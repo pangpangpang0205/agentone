@@ -1,0 +1,16 @@
+[package]
+name = "workbench-terminal"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+alacritty_terminal.workspace = true
+anyhow.workspace = true
+arboard.workspace = true
+chrono.workspace = true
+flume.workspace = true
+gpui-kit.workspace = true
+png.workspace = true
+tracing.workspace = true
+workbench-core.workspace = true

@@ -1,0 +1,16 @@
+[package]
+name = "agentone"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+chrono.workspace = true
+flume.workspace = true
+gpui-kit.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+uuid.workspace = true
+workbench-core.workspace = true
+workbench-terminal.workspace = true

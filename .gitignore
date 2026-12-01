@@ -1,0 +1,51 @@
+# Rust build artifacts
+/target/
+**/*.rs.bk
+*.pdb
+*.profraw
+Cargo.lock.bak
+
+# macOS app bundle & release artifacts
+/dist/
+*.app/
+*.dmg
+*.pkg
+
+# Local databases & runtime files
+*.db
+*.db-shm
+*.db-wal
+*.log
+*.tmp
+
+# Git worktrees
+.worktrees/
+
+# Internal AI & planning docs
+/AGENTS.md
+/CLAUDE.md
+/ROADMAP.md
+/SPEC.md
+
+# Secrets & local environment files
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+
+# macOS & OS metadata
+.DS_Store
+._*
+.Spotlight-V100
+.Trashes
+Thumbs.db
+
+# Editors & IDEs
+.vscode/
+.idea/
+*.swp
+*.swo
+*~

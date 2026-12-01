@@ -1,0 +1,1042 @@
+use chrono::{DateTime, Utc};
+use gpui_kit::component::input::InputState;
+use gpui_kit::*;
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use workbench_core::agent::AgentRegistry;
+use workbench_core::agent::status::{
+    MIN_TASK_RUN_DURATION_MS, NOTIFICATION_COOLDOWN_MS, NotificationReason,
+    SESSION_STARTUP_GRACE_MS, SessionActivityProbe, collect_parents_with_children,
+    default_session_title, detect_needs_attention, evaluate_session_status,
+    infer_session_title_from_terminal, is_auto_replaceable_title, new_process_scanner,
+    play_soft_notification_sound,
+};
+use workbench_core::git::GitWatcher;
+use workbench_core::git::worktree::{create_session_worktree, remove_session_worktree};
+use workbench_core::model::{
+    AgentKind, GitRepoStatus, Project, Session, SessionStatus, SystemTelemetrySample,
+    TelemetryRingBuffer,
+};
+use workbench_core::storage::WorkbenchStore;
+use workbench_core::telemetry::SystemMonitor;
+use workbench_core::telemetry::provider::{
+    TelemetryRegistry, UsageTelemetrySnapshot, parse_usage_from_terminal_text,
+};
+use workbench_terminal::TerminalView;
+
+/// 右侧主视口路由模式。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ViewportMode {
+    Terminal,
+    Matrix,
+    FilesDiff,
+    Dashboard,
+}
+
+/// Files & Diff 展示模式。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DiffDisplayMode {
+    Unified,
+    Split,
+}
+
+/// 记录单个会话的任务连续运行与通知冷却状态，过滤普通 Ready/Running 抖动。
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SessionTaskTracker {
+    pub spawned_at_ms: i64,
+    pub running_since_ms: Option<i64>,
+    pub last_notified_ms: i64,
+}
+
+/// 桌面工作台统一根状态（由 GPUI Entity 托管）。
+pub struct WorkbenchView {
+    pub store: WorkbenchStore,
+    pub agents: AgentRegistry,
+    pub _telemetry_providers: Arc<TelemetryRegistry>,
+    pub git_watcher: GitWatcher,
+    pub _sys_monitor: SystemMonitor,
+    pub projects: Vec<Project>,
+    pub sessions: Vec<Session>,
+    pub terminals: HashMap<String, Entity<TerminalView>>,
+    pub git_statuses: HashMap<String, GitRepoStatus>,
+    pub telemetry: TelemetryRingBuffer,
+    pub active_usage: UsageTelemetrySnapshot,
+    pub active_project_id: Option<String>,
+    pub active_session_id: Option<String>,
+    pub mode: ViewportMode,
+    pub diff_mode: DiffDisplayMode,
+    pub matrix_cols: usize,
+    pub sidebar_collapsed: bool,
+    pub sidebar_width: f32,
+    pub selected_diff_file_idx: usize,
+    pub pending_focus_terminal: bool,
+    pub agent_picker_project_id: Option<String>,
+    pub new_session_use_worktree: bool,
+    pub new_session_name_input: Option<Entity<InputState>>,
+    pub pending_clear_new_session_name: bool,
+    pub rename_session_id: Option<String>,
+    pub rename_input: Option<Entity<InputState>>,
+    pub pending_rename_prefill: Option<String>,
+    pub confirm_close_session_id: Option<String>,
+    pub modal_focus_handle: FocusHandle,
+    pub pending_focus_modal: bool,
+    /// 任务执行完成或需要人工介入且尚未查看的会话 ID 集合（在左侧会话行显示小红点）。
+    pub unread_sessions: HashSet<String>,
+    pub session_task_trackers: HashMap<String, SessionTaskTracker>,
+    /// 是否打开科技感 About Agentone 弹层。
+    pub show_about_modal: bool,
+    /// 左上角炫光与 About 星轨的连续动画相位（弧度）。
+    pub glare_phase: f32,
+}
+
+impl WorkbenchView {
+    pub fn new(cx: &mut Context<Self>) -> Self {
+        let store = WorkbenchStore::open_default()
+            .or_else(|_| WorkbenchStore::open_in_memory())
+            .expect("failed to initialize sqlite store");
+
+        let mut projects = store.list_projects().unwrap_or_default();
+        if projects.is_empty()
+            && let Ok(cwd) = std::env::current_dir()
+            && cwd.join(".git").exists()
+            && let Ok(proj) = store.add_project(&cwd)
+        {
+            projects.push(proj);
+        }
+
+        let mut sessions = store.list_sessions().unwrap_or_default();
+        if sessions.is_empty()
+            && let Some(first_proj) = projects.first()
+        {
+            let now = Utc::now();
+            let s = Session {
+                id: uuid::Uuid::new_v4().to_string(),
+                project_id: first_proj.id.clone(),
+                agent: AgentKind::Terminal,
+                title: "zsh 主终端".to_string(),
+                model: None,
+                status: SessionStatus::Ready,
+                pinned: false,
+                sort_order: 0,
+                worktree_path: None,
+                created_at: now,
+                updated_at: now,
+            };
+            let _ = store.upsert_session(&s);
+            sessions.push(s);
+        }
+
+        let active_project_id = projects.first().map(|p| p.id.clone());
+        let active_session_id = sessions.first().map(|s| s.id.clone());
+        let sidebar_width = store
+            .get_pref("sidebar_width")
+            .ok()
+            .flatten()
+            .and_then(|s| s.parse::<f32>().ok())
+            .unwrap_or(272.0)
+            .clamp(220.0, 420.0);
+
+        let (git_tx, git_rx) = flume::unbounded::<GitRepoStatus>();
+        let git_watcher = GitWatcher::spawn(git_tx);
+        for p in &projects {
+            git_watcher.watch_project(p.id.clone(), p.path.clone());
+        }
+
+        let (sys_tx, sys_rx) = flume::unbounded::<SystemTelemetrySample>();
+        let sys_monitor = SystemMonitor::spawn(sys_tx);
+
+        let active_parents: Arc<Mutex<HashSet<u32>>> = Arc::new(Mutex::new(HashSet::new()));
+        let active_parents_bg = Arc::clone(&active_parents);
+        let _ = std::thread::Builder::new()
+            .name("session-status-scanner".to_string())
+            .spawn(move || {
+                let Some(mut scanner) = new_process_scanner() else {
+                    return;
+                };
+                loop {
+                    let parents = collect_parents_with_children(&mut scanner);
+                    if let Ok(mut guard) = active_parents_bg.lock() {
+                        *guard = parents;
+                    }
+                    std::thread::sleep(Duration::from_millis(700));
+                }
+            });
+
+        let telemetry_providers = Arc::new(TelemetryRegistry::with_defaults());
+        let providers_bg = Arc::clone(&telemetry_providers);
+
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            let mut tick_count: u64 = 0;
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(200))
+                    .await;
+                tick_count = tick_count.wrapping_add(1);
+
+                let mut git_updates = Vec::new();
+                while let Ok(st) = git_rx.try_recv() {
+                    git_updates.push(st);
+                }
+
+                let mut sys_updates = Vec::new();
+                while let Ok(sample) = sys_rx.try_recv() {
+                    sys_updates.push(sample);
+                }
+
+                let check_status = tick_count.is_multiple_of(3);
+                let check_usage = tick_count == 3 || tick_count.is_multiple_of(24);
+                if git_updates.is_empty() && sys_updates.is_empty() && !check_status && !check_usage
+                {
+                    continue;
+                }
+
+                let parents_snapshot = if check_status {
+                    active_parents
+                        .lock()
+                        .map(|g| g.clone())
+                        .unwrap_or_default()
+                } else {
+                    HashSet::new()
+                };
+
+                // 每 5 秒在后台只读解析一次当前会话的 CLI usage 日志
+                let usage_snapshot = if check_usage {
+                    let target = this
+                        .read_with(cx, |view, _| {
+                            let sess = view.active_session()?;
+                            let proj = view
+                                .projects
+                                .iter()
+                                .find(|p| p.id == sess.project_id)?;
+                            Some((sess.agent, proj.path.clone()))
+                        })
+                        .ok()
+                        .flatten();
+                    if let Some((agent, path)) = target {
+                        let prov = Arc::clone(&providers_bg);
+                        Some(
+                            cx.background_executor()
+                                .spawn(async move { prov.query(agent, &path) })
+                                .await,
+                        )
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+
+                let updated = this.update(cx, |view, cx| {
+                    let mut changed = false;
+                    for st in git_updates {
+                        view.git_statuses.insert(st.project_id.clone(), st);
+                        changed = true;
+                    }
+                    for sample in sys_updates {
+                        view.telemetry.push(sample);
+                        changed = true;
+                    }
+                    if check_status && view.refresh_session_statuses(&parents_snapshot, cx) {
+                        changed = true;
+                    }
+                    // 每 600ms 从当前活跃终端可视文本与 PTY 吞吐率实时提取 Model / Effort / 5h&7d Limit / t/s
+                    if check_status
+                        && let Some(term_entity) = view.active_terminal()
+                    {
+                        let ts = term_entity.read(cx).terminal_state();
+                        let screen_text = ts.visible_text();
+                        let live_tps = ts.live_tokens_per_sec();
+                        let mut parsed = parse_usage_from_terminal_text(&screen_text, live_tps);
+                        if let Some(ref log_usage) = usage_snapshot {
+                            // 本地日志的累计 Token 与估算费用更准确，优先采纳，其余字段由终端实时解析补全
+                            if log_usage.total_tokens.is_some() {
+                                parsed.total_tokens = log_usage.total_tokens;
+                            }
+                            if log_usage.estimated_cost_usd.is_some() {
+                                parsed.estimated_cost_usd = log_usage.estimated_cost_usd;
+                            }
+                            parsed.merge_fallback(log_usage);
+                        } else {
+                            // 保留之前已解析到的持久 Token/费用/模型字段，避免切换瞬间闪烁
+                            let mut prev_keep = view.active_usage.clone();
+                            prev_keep.tokens_per_sec = None;
+                            parsed.merge_fallback(&prev_keep);
+                        }
+                        if parsed != view.active_usage {
+                            view.active_usage = parsed.clone();
+                            changed = true;
+                        }
+                        // 将探测到的真实模型与首条提问语义标题同步到左侧会话行
+                        if let Some(active_id) = view.active_session_id.clone()
+                            && let Some(sess) =
+                                view.sessions.iter_mut().find(|s| s.id == active_id)
+                        {
+                            if let Some(ref model_name) = parsed.model {
+                                let display_model = match &parsed.effort {
+                                    Some(eff) => {
+                                        format!("{}-{}", model_name, eff.to_ascii_lowercase())
+                                    }
+                                    None => model_name.clone(),
+                                };
+                                if sess.model.as_deref() != Some(display_model.as_str()) {
+                                    sess.model = Some(display_model);
+                                    changed = true;
+                                }
+                            }
+                            if is_auto_replaceable_title(&sess.title)
+                                && let Some(inferred) =
+                                    infer_session_title_from_terminal(&screen_text)
+                            {
+                                sess.title = inferred;
+                                sess.updated_at = Utc::now();
+                                let _ = view.store.upsert_session(sess);
+                                changed = true;
+                            }
+                        }
+                    } else if let Some(usage) = usage_snapshot
+                        && usage != view.active_usage
+                    {
+                        view.active_usage = usage;
+                        changed = true;
+                    }
+                    if changed {
+                        cx.notify();
+                    }
+                });
+
+                if updated.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+
+        let mut view = Self {
+            store,
+            agents: AgentRegistry::with_builtins(),
+            _telemetry_providers: telemetry_providers,
+            git_watcher,
+            _sys_monitor: sys_monitor,
+            projects,
+            sessions,
+            terminals: HashMap::new(),
+            git_statuses: HashMap::new(),
+            telemetry: TelemetryRingBuffer::new(60),
+            active_usage: UsageTelemetrySnapshot::default(),
+            active_project_id,
+            active_session_id,
+            mode: ViewportMode::Terminal,
+            diff_mode: DiffDisplayMode::Unified,
+            matrix_cols: 2,
+            sidebar_collapsed: false,
+            sidebar_width,
+            selected_diff_file_idx: 0,
+            pending_focus_terminal: true,
+            agent_picker_project_id: None,
+            new_session_use_worktree: false,
+            new_session_name_input: None,
+            pending_clear_new_session_name: false,
+            rename_session_id: None,
+            rename_input: None,
+            pending_rename_prefill: None,
+            confirm_close_session_id: None,
+            modal_focus_handle: cx.focus_handle(),
+            pending_focus_modal: false,
+            unread_sessions: HashSet::new(),
+            session_task_trackers: HashMap::new(),
+            show_about_modal: false,
+            glare_phase: 0.0,
+        };
+
+        // 轻量 20fps 炫光动画心跳（仅在侧边栏可见或 About 页打开时推进相位）
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| loop {
+            cx.background_executor()
+                .timer(Duration::from_millis(50))
+                .await;
+            let res = this.update(cx, |view, cx| {
+                if !view.sidebar_collapsed || view.show_about_modal {
+                    view.glare_phase = (view.glare_phase + 0.085) % (std::f32::consts::TAU * 64.0);
+                    cx.notify();
+                }
+            });
+            if res.is_err() {
+                break;
+            }
+        })
+        .detach();
+
+        if let Some(sid) = view.active_session_id.clone() {
+            view.ensure_terminal_for_session(&sid, None, cx);
+        }
+
+        view
+    }
+
+    fn refresh_session_statuses(
+        &mut self,
+        active_parents: &HashSet<u32>,
+        cx: &App,
+    ) -> bool {
+        let now_ms = Utc::now().timestamp_millis();
+        let active_sid = self.active_session_id.as_deref();
+        let mut any_changed = false;
+
+        for session in &mut self.sessions {
+            let Some(term_entity) = self.terminals.get(&session.id) else {
+                continue;
+            };
+            let st = term_entity.read(cx).terminal_state();
+            let probe = SessionActivityProbe {
+                pty_alive: st.is_alive(),
+                root_pid: st.pid(),
+                last_output_ms: st.last_output_ms(),
+                now_ms,
+                log_event_ms: None,
+            };
+            let mut next_status = evaluate_session_status(probe, active_parents);
+            if next_status == SessionStatus::Ready && detect_needs_attention(&st.visible_text()) {
+                next_status = SessionStatus::NeedsAttention;
+            }
+
+            let tracker = self
+                .session_task_trackers
+                .entry(session.id.clone())
+                .or_insert(SessionTaskTracker {
+                    spawned_at_ms: now_ms,
+                    running_since_ms: None,
+                    last_notified_ms: 0,
+                });
+
+            let run_duration_ms = if next_status == SessionStatus::Running {
+                tracker.running_since_ms.get_or_insert(now_ms);
+                0
+            } else {
+                tracker
+                    .running_since_ms
+                    .take()
+                    .map(|start| now_ms.saturating_sub(start))
+                    .unwrap_or(0)
+            };
+
+            if next_status != session.status {
+                let prev = session.status;
+                session.status = next_status;
+                session.updated_at = Utc::now();
+                any_changed = true;
+
+                let is_focused_session =
+                    self.mode == ViewportMode::Terminal && active_sid == Some(session.id.as_str());
+                let past_startup_grace =
+                    now_ms.saturating_sub(tracker.spawned_at_ms) >= SESSION_STARTUP_GRACE_MS;
+                let cooldown_ok =
+                    now_ms.saturating_sub(tracker.last_notified_ms) >= NOTIFICATION_COOLDOWN_MS;
+
+                // 仅在「需要人工介入」或「真实长任务执行完成（连续运行 >= 6s 且过启动保护期）」时通知，
+                // 普通 Ready/Running 短时抖动绝不发声也不亮红点。
+                let notify_reason = if next_status == SessionStatus::NeedsAttention
+                    && prev != SessionStatus::NeedsAttention
+                {
+                    Some(NotificationReason::NeedsAttention)
+                } else if prev == SessionStatus::Running
+                    && next_status == SessionStatus::Ready
+                    && past_startup_grace
+                    && run_duration_ms >= MIN_TASK_RUN_DURATION_MS
+                {
+                    Some(NotificationReason::TaskCompleted)
+                } else {
+                    None
+                };
+
+                if let Some(reason) = notify_reason {
+                    if !is_focused_session {
+                        self.unread_sessions.insert(session.id.clone());
+                    }
+                    if cooldown_ok {
+                        tracker.last_notified_ms = now_ms;
+                        play_soft_notification_sound(reason);
+                    }
+                }
+            }
+        }
+        any_changed
+    }
+
+    /// 调整 Matrix 模式下各终端格的刷新周期（聚焦格 16ms 高刷，非聚焦格 64ms 降频）。
+    pub fn apply_matrix_throttling(&self, cx: &App) {
+        let active_sid = self.active_session_id.as_deref();
+        for (sid, term) in &self.terminals {
+            let interval = if self.mode == ViewportMode::Matrix && active_sid != Some(sid.as_str())
+            {
+                64
+            } else {
+                16
+            };
+            term.read(cx).set_frame_interval_ms(interval);
+        }
+    }
+
+    pub fn ensure_terminal_for_session(
+        &mut self,
+        session_id: &str,
+        resume_id: Option<&str>,
+        cx: &mut Context<Self>,
+    ) -> Option<Entity<TerminalView>> {
+        if resume_id.is_none()
+            && let Some(existing) = self.terminals.get(session_id)
+        {
+            return Some(existing.clone());
+        }
+        let session = self.sessions.iter().find(|s| s.id == session_id)?;
+        let cwd = session
+            .worktree_path
+            .clone()
+            .or_else(|| {
+                self.projects
+                    .iter()
+                    .find(|p| p.id == session.project_id)
+                    .map(|p| p.path.clone())
+            })
+            .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/")));
+
+        let adapter = self.agents.get(session.agent);
+        let cfg = adapter.build_pty_config(
+            cwd,
+            120,
+            36,
+            resume_id,
+            session.model.as_deref(),
+            Vec::new(),
+        );
+
+        let term_entity =
+            cx.new(|cx| TerminalView::spawn(cfg, cx).expect("failed to spawn terminal view"));
+        self.session_task_trackers.insert(
+            session_id.to_string(),
+            SessionTaskTracker {
+                spawned_at_ms: Utc::now().timestamp_millis(),
+                running_since_ms: None,
+                last_notified_ms: 0,
+            },
+        );
+        if let Some(old) = self
+            .terminals
+            .insert(session_id.to_string(), term_entity.clone())
+        {
+            old.read(cx).shutdown();
+        }
+        Some(term_entity)
+    }
+
+    pub fn active_terminal(&self) -> Option<Entity<TerminalView>> {
+        let sid = self.active_session_id.as_deref()?;
+        self.terminals.get(sid).cloned()
+    }
+
+    pub fn shutdown_all_terminals(&self, cx: &App) {
+        for term in self.terminals.values() {
+            term.read(cx).shutdown();
+        }
+    }
+
+    pub fn active_project(&self) -> Option<&Project> {
+        let id = self.active_project_id.as_deref()?;
+        self.projects.iter().find(|p| p.id == id)
+    }
+
+    pub fn active_session(&self) -> Option<&Session> {
+        let id = self.active_session_id.as_deref()?;
+        self.sessions.iter().find(|s| s.id == id)
+    }
+
+    pub fn active_git_status(&self) -> Option<&GitRepoStatus> {
+        let id = self.active_project_id.as_deref()?;
+        self.git_statuses.get(id)
+    }
+
+    pub fn running_session_count(&self) -> usize {
+        self.sessions
+            .iter()
+            .filter(|s| s.status == SessionStatus::Running)
+            .count()
+    }
+
+    pub fn open_add_project_dialog(&mut self, cx: &mut Context<Self>) {
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some("选择本地项目目录".into()),
+        });
+
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            if let Ok(Ok(Some(paths))) = rx.await
+                && let Some(path) = paths.into_iter().next()
+            {
+                let _ = this.update(cx, |view, cx| {
+                    view.add_project_path(path, cx);
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub fn add_project_path(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        if let Ok(proj) = self.store.add_project(&path) {
+            self.git_watcher
+                .watch_project(proj.id.clone(), proj.path.clone());
+            self.active_project_id = Some(proj.id.clone());
+            self.projects = self.store.list_projects().unwrap_or_default();
+            cx.notify();
+        }
+    }
+
+    pub fn remove_project(&mut self, project_id: &str, cx: &mut Context<Self>) {
+        self.git_watcher.unwatch_project(project_id.to_string());
+        let victim_ids: Vec<String> = self
+            .sessions
+            .iter()
+            .filter(|s| s.project_id == project_id)
+            .map(|s| s.id.clone())
+            .collect();
+        for sid in victim_ids {
+            if let Some(term) = self.terminals.remove(&sid) {
+                term.read(cx).shutdown();
+            }
+        }
+        let _ = self.store.remove_project(project_id);
+        self.git_statuses.remove(project_id);
+        self.projects = self.store.list_projects().unwrap_or_default();
+        self.sessions = self.store.list_sessions().unwrap_or_default();
+        if self.active_project_id.as_deref() == Some(project_id) {
+            self.active_project_id = self.projects.first().map(|p| p.id.clone());
+            self.active_session_id = self.sessions.first().map(|s| s.id.clone());
+        }
+        cx.notify();
+    }
+
+    pub fn toggle_pin_project(&mut self, project_id: &str, cx: &mut Context<Self>) {
+        if let Some(p) = self.projects.iter().find(|p| p.id == project_id) {
+            let next = !p.pinned;
+            let _ = self.store.set_project_pinned(project_id, next);
+            self.projects = self.store.list_projects().unwrap_or_default();
+            cx.notify();
+        }
+    }
+
+    /// 拖拽重排项目顺序（跨置顶分组拖拽时同步目标分组的置顶状态并持久化到 SQLite）。
+    pub fn reorder_project(&mut self, from_id: &str, to_id: &str, cx: &mut Context<Self>) {
+        if from_id == to_id {
+            return;
+        }
+        let Some(from_idx) = self.projects.iter().position(|p| p.id == from_id) else {
+            return;
+        };
+        let Some(to_idx) = self.projects.iter().position(|p| p.id == to_id) else {
+            return;
+        };
+        let target_pinned = self.projects[to_idx].pinned;
+        let mut item = self.projects.remove(from_idx);
+        item.pinned = target_pinned;
+        let insert_idx = self
+            .projects
+            .iter()
+            .position(|p| p.id == to_id)
+            .unwrap_or(self.projects.len());
+        self.projects.insert(insert_idx, item);
+        for (i, p) in self.projects.iter_mut().enumerate() {
+            p.sort_order = i as i64;
+        }
+        let _ = self.store.save_project_order(&self.projects);
+        cx.notify();
+    }
+
+    /// 切换单个会话的置顶状态，置顶会话自动浮到所属项目顶部并持久化。
+    pub fn toggle_pin_session(&mut self, session_id: &str, cx: &mut Context<Self>) {
+        let Some(pos) = self.sessions.iter().position(|s| s.id == session_id) else {
+            return;
+        };
+        let next_pinned = !self.sessions[pos].pinned;
+        self.sessions[pos].pinned = next_pinned;
+        self.sessions.sort_by(|a, b| {
+            b.pinned
+                .cmp(&a.pinned)
+                .then_with(|| a.sort_order.cmp(&b.sort_order))
+                .then_with(|| b.updated_at.cmp(&a.updated_at))
+        });
+        for (i, s) in self.sessions.iter_mut().enumerate() {
+            s.sort_order = i as i64;
+        }
+        let _ = self.store.set_session_pinned(session_id, next_pinned);
+        let _ = self.store.save_session_order(&self.sessions);
+        cx.notify();
+    }
+
+    /// 同项目内拖拽重排会话顺序（跨置顶分组时同步目标分组的置顶状态并持久化）。
+    pub fn reorder_session(&mut self, from_id: &str, to_id: &str, cx: &mut Context<Self>) {
+        if from_id == to_id {
+            return;
+        }
+        let Some(from_idx) = self.sessions.iter().position(|s| s.id == from_id) else {
+            return;
+        };
+        let Some(to_idx) = self.sessions.iter().position(|s| s.id == to_id) else {
+            return;
+        };
+        if self.sessions[from_idx].project_id != self.sessions[to_idx].project_id {
+            return;
+        }
+        let target_pinned = self.sessions[to_idx].pinned;
+        let mut item = self.sessions.remove(from_idx);
+        item.pinned = target_pinned;
+        let insert_idx = self
+            .sessions
+            .iter()
+            .position(|s| s.id == to_id)
+            .unwrap_or(self.sessions.len());
+        self.sessions.insert(insert_idx, item);
+        for (i, s) in self.sessions.iter_mut().enumerate() {
+            s.sort_order = i as i64;
+        }
+        let _ = self.store.save_session_order(&self.sessions);
+        cx.notify();
+    }
+
+    pub fn toggle_collapse_project(&mut self, project_id: &str, cx: &mut Context<Self>) {
+        if let Some(p) = self.projects.iter_mut().find(|p| p.id == project_id) {
+            p.collapsed = !p.collapsed;
+            let _ = self.store.set_project_collapsed(project_id, p.collapsed);
+            cx.notify();
+        }
+    }
+
+    pub fn open_agent_picker(&mut self, project_id: &str, cx: &mut Context<Self>) {
+        self.confirm_close_session_id = None;
+        self.rename_session_id = None;
+        self.show_about_modal = false;
+        self.agent_picker_project_id = Some(project_id.to_string());
+        self.pending_clear_new_session_name = true;
+        self.pending_focus_modal = true;
+        cx.notify();
+    }
+
+    pub fn open_rename_session(&mut self, session_id: &str, cx: &mut Context<Self>) {
+        let Some(sess) = self.sessions.iter().find(|s| s.id == session_id) else {
+            return;
+        };
+        self.agent_picker_project_id = None;
+        self.confirm_close_session_id = None;
+        self.show_about_modal = false;
+        self.rename_session_id = Some(session_id.to_string());
+        self.pending_rename_prefill = Some(sess.title.clone());
+        cx.notify();
+    }
+
+    pub fn confirm_rename_session(&mut self, cx: &mut Context<Self>) {
+        let Some(sid) = self.rename_session_id.take() else {
+            return;
+        };
+        let new_title = self
+            .rename_input
+            .as_ref()
+            .map(|inp| inp.read(cx).value().trim().to_string())
+            .unwrap_or_default();
+        if !new_title.is_empty()
+            && let Some(sess) = self.sessions.iter_mut().find(|s| s.id == sid)
+        {
+            sess.title = new_title;
+            sess.updated_at = Utc::now();
+            let _ = self.store.upsert_session(sess);
+        }
+        self.pending_rename_prefill = None;
+        self.pending_focus_modal = false;
+        self.pending_focus_terminal = true;
+        cx.notify();
+    }
+
+    pub fn open_about_modal(&mut self, cx: &mut Context<Self>) {
+        self.agent_picker_project_id = None;
+        self.rename_session_id = None;
+        self.confirm_close_session_id = None;
+        self.show_about_modal = true;
+        self.pending_focus_modal = true;
+        cx.notify();
+    }
+
+    pub fn toggle_new_session_worktree(&mut self, cx: &mut Context<Self>) {
+        self.new_session_use_worktree = !self.new_session_use_worktree;
+        cx.notify();
+    }
+
+    pub fn dismiss_modals(&mut self, cx: &mut Context<Self>) {
+        if self.agent_picker_project_id.is_some()
+            || self.confirm_close_session_id.is_some()
+            || self.rename_session_id.is_some()
+            || self.show_about_modal
+        {
+            self.agent_picker_project_id = None;
+            self.confirm_close_session_id = None;
+            self.rename_session_id = None;
+            self.pending_rename_prefill = None;
+            self.show_about_modal = false;
+            self.pending_focus_modal = false;
+            self.pending_focus_terminal = true;
+            cx.notify();
+        }
+    }
+
+    pub fn create_session_for_project(
+        &mut self,
+        project_id: &str,
+        agent: AgentKind,
+        cx: &mut Context<Self>,
+    ) {
+        let adapter = self.agents.get(agent);
+        let now = Utc::now();
+        let full_id = uuid::Uuid::new_v4().to_string();
+        let short_id: String = full_id.chars().take(8).collect();
+        let proj_name = self
+            .projects
+            .iter()
+            .find(|p| p.id == project_id)
+            .map(|p| p.name.clone())
+            .unwrap_or_default();
+
+        // 优先使用用户在新建面板输入的自定义名称；留空则使用语义默认名（首条提问后自动提炼）
+        let custom_title = self
+            .new_session_name_input
+            .as_ref()
+            .map(|inp| inp.read(cx).value().trim().to_string())
+            .filter(|s| !s.is_empty());
+        let title = custom_title
+            .unwrap_or_else(|| default_session_title(agent, &proj_name, self.new_session_use_worktree));
+
+        // 可选 Git Worktree 隔离（同仓多 Agent 并行互不干扰）
+        let worktree_path = if self.new_session_use_worktree {
+            self.projects
+                .iter()
+                .find(|p| p.id == project_id)
+                .and_then(|p| create_session_worktree(&p.path, &short_id).ok())
+        } else {
+            None
+        };
+
+        let session = Session {
+            id: full_id.clone(),
+            project_id: project_id.to_string(),
+            agent,
+            title,
+            model: adapter.default_model().map(ToString::to_string),
+            status: SessionStatus::Running,
+            pinned: false,
+            sort_order: 0,
+            worktree_path,
+            created_at: now,
+            updated_at: now,
+        };
+        let _ = self.store.upsert_session(&session);
+        self.agent_picker_project_id = None;
+        self.pending_focus_modal = false;
+        self.active_project_id = Some(project_id.to_string());
+        self.active_session_id = Some(full_id.clone());
+        self.active_usage = UsageTelemetrySnapshot::default();
+        self.mode = ViewportMode::Terminal;
+        let insert_pos = self
+            .sessions
+            .iter()
+            .position(|s| !s.pinned)
+            .unwrap_or(self.sessions.len());
+        self.sessions.insert(insert_pos, session);
+        for (i, s) in self.sessions.iter_mut().enumerate() {
+            s.sort_order = i as i64;
+        }
+        let _ = self.store.save_session_order(&self.sessions);
+        self.ensure_terminal_for_session(&full_id, None, cx);
+        self.apply_matrix_throttling(cx);
+        self.pending_focus_terminal = true;
+        cx.notify();
+    }
+
+    pub fn request_close_session(&mut self, session_id: &str, cx: &mut Context<Self>) {
+        self.agent_picker_project_id = None;
+        self.show_about_modal = false;
+        self.confirm_close_session_id = Some(session_id.to_string());
+        self.pending_focus_modal = true;
+        cx.notify();
+    }
+
+    pub fn confirm_close_session(&mut self, cx: &mut Context<Self>) {
+        let Some(sid) = self.confirm_close_session_id.take() else {
+            return;
+        };
+        if let Some(term) = self.terminals.remove(&sid) {
+            term.read(cx).shutdown();
+        }
+
+        // 若该会话启用了独立 Git Worktree，在后台线程安全清理
+        if let Some(sess) = self.sessions.iter().find(|s| s.id == sid)
+            && let Some(wt_path) = sess.worktree_path.clone()
+            && let Some(repo_path) = self
+                .projects
+                .iter()
+                .find(|p| p.id == sess.project_id)
+                .map(|p| p.path.clone())
+        {
+            std::thread::spawn(move || {
+                let _ = remove_session_worktree(&repo_path, &wt_path);
+            });
+        }
+
+        let _ = self.store.delete_session(&sid);
+        self.unread_sessions.remove(&sid);
+        self.session_task_trackers.remove(&sid);
+        self.sessions.retain(|s| s.id != sid);
+        if self.active_session_id.as_deref() == Some(sid.as_str()) {
+            self.active_session_id = self.sessions.first().map(|s| s.id.clone());
+            if let Some(next_id) = self.active_session_id.clone() {
+                self.ensure_terminal_for_session(&next_id, None, cx);
+            }
+        }
+        self.pending_focus_terminal = true;
+        cx.notify();
+    }
+
+    pub fn resume_session(&mut self, session_id: &str, cx: &mut Context<Self>) {
+        let short_id = session_id.chars().take(8).collect::<String>();
+        self.unread_sessions.remove(session_id);
+        if let Some(s) = self.sessions.iter_mut().find(|s| s.id == session_id) {
+            s.status = SessionStatus::Running;
+            s.updated_at = Utc::now();
+            self.active_project_id = Some(s.project_id.clone());
+            self.active_session_id = Some(s.id.clone());
+        }
+        self.mode = ViewportMode::Terminal;
+        self.ensure_terminal_for_session(session_id, Some(&short_id), cx);
+        self.pending_focus_terminal = true;
+        cx.notify();
+    }
+
+    pub fn select_session(&mut self, session_id: &str, cx: &mut Context<Self>) {
+        if let Some(s) = self.sessions.iter().find(|s| s.id == session_id) {
+            self.unread_sessions.remove(session_id);
+            self.active_project_id = Some(s.project_id.clone());
+            self.active_session_id = Some(s.id.clone());
+            self.active_usage = UsageTelemetrySnapshot::default();
+            self.mode = ViewportMode::Terminal;
+            self.ensure_terminal_for_session(session_id, None, cx);
+            self.apply_matrix_throttling(cx);
+            self.pending_focus_terminal = true;
+            cx.notify();
+        }
+    }
+
+    pub fn focus_matrix_session(&mut self, session_id: &str, cx: &mut Context<Self>) {
+        if let Some(s) = self.sessions.iter().find(|s| s.id == session_id) {
+            self.unread_sessions.remove(session_id);
+            self.active_project_id = Some(s.project_id.clone());
+            self.active_session_id = Some(s.id.clone());
+            self.ensure_terminal_for_session(session_id, None, cx);
+            self.apply_matrix_throttling(cx);
+            self.pending_focus_terminal = true;
+            cx.notify();
+        }
+    }
+
+    pub fn set_matrix_cols(&mut self, cols: usize, cx: &mut Context<Self>) {
+        self.matrix_cols = cols.clamp(2, 3);
+        let limit = self.matrix_cols * 2;
+        let ids: Vec<String> = self
+            .sessions
+            .iter()
+            .take(limit)
+            .map(|s| s.id.clone())
+            .collect();
+        for id in ids {
+            self.ensure_terminal_for_session(&id, None, cx);
+        }
+        self.apply_matrix_throttling(cx);
+        cx.notify();
+    }
+
+    pub fn select_relative_session(&mut self, delta: isize, cx: &mut Context<Self>) {
+        if self.sessions.is_empty() {
+            return;
+        }
+        let cur = self
+            .active_session_id
+            .as_deref()
+            .and_then(|id| self.sessions.iter().position(|s| s.id == id))
+            .unwrap_or(0);
+        let len = self.sessions.len() as isize;
+        let next_idx = ((cur as isize + delta).rem_euclid(len)) as usize;
+        let next_id = self.sessions[next_idx].id.clone();
+        self.select_session(&next_id, cx);
+    }
+
+    pub fn open_diff_for_project(&mut self, project_id: &str, cx: &mut Context<Self>) {
+        self.active_project_id = Some(project_id.to_string());
+        self.selected_diff_file_idx = 0;
+        self.mode = ViewportMode::FilesDiff;
+        self.git_watcher.refresh_all();
+        cx.notify();
+    }
+
+    pub fn set_diff_mode(&mut self, mode: DiffDisplayMode, cx: &mut Context<Self>) {
+        self.diff_mode = mode;
+        cx.notify();
+    }
+
+    pub fn set_mode(&mut self, mode: ViewportMode, cx: &mut Context<Self>) {
+        self.mode = mode;
+        match mode {
+            ViewportMode::FilesDiff => self.git_watcher.refresh_all(),
+            ViewportMode::Matrix => {
+                let limit = self.matrix_cols * 2;
+                let ids: Vec<String> = self
+                    .sessions
+                    .iter()
+                    .take(limit)
+                    .map(|s| s.id.clone())
+                    .collect();
+                for id in ids {
+                    self.ensure_terminal_for_session(&id, None, cx);
+                }
+                self.apply_matrix_throttling(cx);
+                self.pending_focus_terminal = true;
+            }
+            ViewportMode::Terminal => {
+                self.apply_matrix_throttling(cx);
+                self.pending_focus_terminal = true;
+            }
+            ViewportMode::Dashboard => {}
+        }
+        cx.notify();
+    }
+
+    pub fn toggle_mode(&mut self, target: ViewportMode, cx: &mut Context<Self>) {
+        if self.mode == target {
+            self.set_mode(ViewportMode::Terminal, cx);
+        } else {
+            self.set_mode(target, cx);
+        }
+    }
+
+    pub fn toggle_sidebar(&mut self, cx: &mut Context<Self>) {
+        self.sidebar_collapsed = !self.sidebar_collapsed;
+        cx.notify();
+    }
+}
+
+pub fn format_relative_time(dt: DateTime<Utc>) -> String {
+    let secs = Utc::now().signed_duration_since(dt).num_seconds().max(0);
+    if secs < 60 {
+        "刚刚".to_string()
+    } else if secs < 3600 {
+        format!("{}m", secs / 60)
+    } else if secs < 86400 {
+        format!("{}h", secs / 3600)
+    } else {
+        format!("{}d", secs / 86400)
+    }
+}
