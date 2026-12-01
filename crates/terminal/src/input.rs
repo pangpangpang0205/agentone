@@ -7,7 +7,7 @@ use gpui_kit::*;
 use std::ops::Range;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use workbench_core::pty::PtyConfig;
 
 gpui_kit::actions!(terminal, [CopySelection, PasteClipboard]);
@@ -107,7 +107,11 @@ pub struct TerminalView {
     frame_interval_ms: Arc<AtomicU64>,
     marked_text: String,
     dragging: bool,
+    drag_activated: bool,
     drag_start: Option<GridPos>,
+    drag_start_px: Option<Point<Pixels>>,
+    last_scroll_at: Option<Instant>,
+    scroll_pixel_accum: f32,
     copied_toast_visible: bool,
     copied_toast_seq: u64,
 }
@@ -147,7 +151,11 @@ impl TerminalView {
             frame_interval_ms,
             marked_text: String::new(),
             dragging: false,
+            drag_activated: false,
             drag_start: None,
+            drag_start_px: None,
+            last_scroll_at: None,
+            scroll_pixel_accum: 0.0,
             copied_toast_visible: false,
             copied_toast_seq: 0,
         })
@@ -383,9 +391,27 @@ impl Render for TerminalView {
             }))
             .on_key_down(cx.listener(Self::handle_key_down))
             .on_scroll(cx.listener(|this, event: &ScrollEvent, _window, cx| {
+                // 触摸板/滚轮滑动时立即终止任何拖拽状态，彻底避免滚动误触发文字选择
+                this.dragging = false;
+                this.drag_activated = false;
+                this.drag_start = None;
+                this.drag_start_px = None;
+                this.last_scroll_at = Some(Instant::now());
+
                 let delta_y = match event.delta {
-                    ScrollDelta::Lines(pt) => pt.y.round() as i32,
-                    ScrollDelta::Pixels(pt) => (f32::from(pt.y) / 16.0).round() as i32,
+                    ScrollDelta::Lines(pt) => {
+                        this.scroll_pixel_accum = 0.0;
+                        pt.y.round() as i32
+                    }
+                    ScrollDelta::Pixels(pt) => {
+                        this.scroll_pixel_accum += f32::from(pt.y);
+                        let step = 18.0_f32;
+                        let lines = (this.scroll_pixel_accum / step).trunc() as i32;
+                        if lines != 0 {
+                            this.scroll_pixel_accum -= lines as f32 * step;
+                        }
+                        lines
+                    }
                 };
                 if delta_y != 0 {
                     this.state.scroll_lines(delta_y);
@@ -399,19 +425,32 @@ impl Render for TerminalView {
                     let pos = this.point_to_grid(event.position);
                     if event.click_count >= 3 {
                         this.dragging = false;
+                        this.drag_activated = false;
                         this.drag_start = None;
+                        this.drag_start_px = None;
                         this.state.set_selection(this.state.line_selection(pos.row));
                         // 类 tmux：三击选整行立即自动复制
                         this.copy_selection(cx);
                     } else if event.click_count == 2 {
                         this.dragging = false;
+                        this.drag_activated = false;
                         this.drag_start = None;
+                        this.drag_start_px = None;
                         this.state.set_selection(this.state.word_selection(pos));
                         // 类 tmux：双击选词立即自动复制
                         this.copy_selection(cx);
                     } else {
-                        this.dragging = true;
-                        this.drag_start = Some(pos);
+                        let just_scrolled = this
+                            .last_scroll_at
+                            .is_some_and(|t| t.elapsed() < Duration::from_millis(120));
+                        this.dragging = !just_scrolled;
+                        this.drag_activated = false;
+                        this.drag_start = if just_scrolled { None } else { Some(pos) };
+                        this.drag_start_px = if just_scrolled {
+                            None
+                        } else {
+                            Some(event.position)
+                        };
                         this.state.set_selection(None);
                     }
                     cx.notify();
@@ -428,22 +467,46 @@ impl Render for TerminalView {
                 }),
             )
             .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _window, cx| {
-                if this.dragging
-                    && let Some(start) = this.drag_start
-                {
-                    let end = this.point_to_grid(event.position);
-                    if start != end {
-                        this.state
-                            .set_selection(Some(SelectionRange { start, end }));
-                        cx.notify();
+                if !this.dragging {
+                    return;
+                }
+                // 严格校验左键确实处于按下状态，防止触摸板手势/弹窗切换后拖拽状态粘滞
+                if event.pressed_button != Some(MouseButton::Left) {
+                    this.dragging = false;
+                    this.drag_activated = false;
+                    this.drag_start = None;
+                    this.drag_start_px = None;
+                    return;
+                }
+                let Some(start) = this.drag_start else {
+                    return;
+                };
+                if !this.drag_activated {
+                    if let Some(start_px) = this.drag_start_px {
+                        let dx = f32::from(event.position.x) - f32::from(start_px.x);
+                        let dy = f32::from(event.position.y) - f32::from(start_px.y);
+                        if dx.hypot(dy) < 4.0 {
+                            return;
+                        }
                     }
+                    this.drag_activated = true;
+                }
+                let end = this.point_to_grid(event.position);
+                if start != end {
+                    this.state
+                        .set_selection(Some(SelectionRange { start, end }));
+                    cx.notify();
                 }
             }))
             .on_mouse_up(
                 MouseButton::Left,
                 cx.listener(|this, _event: &MouseUpEvent, _window, cx| {
-                    if this.dragging {
-                        this.dragging = false;
+                    let should_copy = this.dragging && this.drag_activated;
+                    this.dragging = false;
+                    this.drag_activated = false;
+                    this.drag_start = None;
+                    this.drag_start_px = None;
+                    if should_copy {
                         // 类 tmux：鼠标松开即自动复制选中内容
                         this.copy_selection(cx);
                     }
@@ -452,8 +515,12 @@ impl Render for TerminalView {
             .on_mouse_up_out(
                 MouseButton::Left,
                 cx.listener(|this, _event: &MouseUpEvent, _window, cx| {
-                    if this.dragging {
-                        this.dragging = false;
+                    let should_copy = this.dragging && this.drag_activated;
+                    this.dragging = false;
+                    this.drag_activated = false;
+                    this.drag_start = None;
+                    this.drag_start_px = None;
+                    if should_copy {
                         this.copy_selection(cx);
                     }
                 }),

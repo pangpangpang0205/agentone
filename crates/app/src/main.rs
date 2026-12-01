@@ -86,6 +86,17 @@ impl Render for WorkbenchView {
             .text_color(Palette::text_primary())
             .flex()
             .flex_col()
+            .when(modal_open, |el| el.key_context("Modal"))
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                let any_modal = this.agent_picker_project_id.is_some()
+                    || this.confirm_close_session_id.is_some()
+                    || this.rename_session_id.is_some()
+                    || this.show_about_modal;
+                if any_modal && event.keystroke.key == "escape" {
+                    this.dismiss_modals(cx);
+                    cx.stop_propagation();
+                }
+            }))
             .on_action(cx.listener(|this, _: &Quit, _, cx| {
                 this.shutdown_all_terminals(cx);
                 cx.quit();

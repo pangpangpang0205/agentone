@@ -1377,14 +1377,19 @@ pub fn render_modals(view: &WorkbenchView, cx: &mut Context<WorkbenchView>) -> O
             .unwrap_or_else(|| "当前会话".to_string());
         let has_worktree = sess.is_some_and(|s| s.worktree_path.is_some());
         let agent_kind = sess.map(|s| s.agent).unwrap_or(AgentKind::Antigravity);
-        let mut badge_bg: Hsla = rgb(0xffffff).into();
-        badge_bg.a = 0.06;
 
         let desc = if has_worktree {
-            "运行中的任务将会停止，并自动清理该会话关联的独立工作树。"
+            "将停止运行中的进程，并自动清理该会话关联的独立 Git Worktree。"
         } else {
-            "运行中的任务将会停止，且无法恢复此终端窗口。"
+            "将停止运行中的进程并关闭此终端，关闭后无法恢复当前输出。"
         };
+
+        let mut danger_bg: Hsla = rgb(0xf85149).into();
+        danger_bg.a = 0.16;
+        let mut danger_hover: Hsla = rgb(0xf85149).into();
+        danger_hover.a = 0.28;
+        let mut danger_border: Hsla = rgb(0xf85149).into();
+        danger_border.a = 0.45;
 
         return Some(
             div()
@@ -1401,111 +1406,164 @@ pub fn render_modals(view: &WorkbenchView, cx: &mut Context<WorkbenchView>) -> O
                     this.dismiss_modals(cx);
                 }))
                 .child(
-                    // 经典 Apple macOS NSAlert 居中构图（276px 宽，14px 圆角，顶部居中图标 + 居中标题文案 + 1:1 等宽双按钮）
+                    // 与 Agentone 暗黑靛蓝风格一致的精致确认卡片（372px 宽，顶栏+正文+底栏分割）
                     div()
                         .id("close-confirm-box")
-                        .w(px(276.))
-                        .rounded(px(14.))
-                        .bg(rgb(0x1d212f))
+                        .w(px(372.))
+                        .rounded(px(12.))
+                        .bg(rgb(0x151926))
                         .border_1()
-                        .border_color(glass_border)
+                        .border_color(Palette::border_subtle())
                         .shadow_xl()
-                        .px_5()
-                        .pt_5()
-                        .pb_4()
+                        .overflow_hidden()
                         .flex()
                         .flex_col()
-                        .items_center()
-                        .gap_3()
                         .on_click(cx.listener(|_, _, _, cx| {
                             cx.stop_propagation();
                         }))
-                        // 居中会话徽标（macOS Alert App Icon 位置）
+                        // 主内容区
                         .child(
                             div()
-                                .w(px(46.))
-                                .h(px(46.))
-                                .rounded(px(12.))
-                                .bg(badge_bg)
-                                .border_1()
-                                .border_color(glass_border)
-                                .shadow_md()
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .child(render_provider_icon(agent_kind, 28.)),
-                        )
-                        // 居中标题与克制说明文案
-                        .child(
-                            div()
+                                .p_4()
                                 .flex()
                                 .flex_col()
-                                .items_center()
-                                .gap(px(6.))
+                                .gap(px(12.))
+                                // 顶行：Agent 徽标 + 标题 + 会话名 + ESC 键帽
                                 .child(
                                     div()
-                                        .text_sm()
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(Palette::text_primary())
-                                        .text_center()
-                                        .child(format!("关闭「{title}」？")),
+                                        .w_full()
+                                        .min_w_0()
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap_2()
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(10.))
+                                                .child(render_provider_badge(
+                                                    agent_kind, 28., 17., 7., false,
+                                                ))
+                                                .child(
+                                                    div()
+                                                        .flex_1()
+                                                        .min_w_0()
+                                                        .flex()
+                                                        .flex_col()
+                                                        .gap(px(2.))
+                                                        .child(
+                                                            div()
+                                                                .text_sm()
+                                                                .font_weight(FontWeight::SEMIBOLD)
+                                                                .text_color(Palette::text_primary())
+                                                                .child("关闭会话"),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .text_xs()
+                                                                .text_color(Palette::text_muted())
+                                                                .truncate()
+                                                                .child(title),
+                                                        ),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .id("close-confirm-x")
+                                                .flex_shrink_0()
+                                                .cursor_pointer()
+                                                .px(px(6.))
+                                                .py(px(2.))
+                                                .rounded(px(5.))
+                                                .bg(Palette::bg_card())
+                                                .border_1()
+                                                .border_color(Palette::border_subtle())
+                                                .hover(|s| s.bg(Palette::bg_active()))
+                                                .text_size(px(10.5))
+                                                .text_color(Palette::text_muted())
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.dismiss_modals(cx);
+                                                }))
+                                                .child("ESC"),
+                                        ),
                                 )
+                                // 说明正文
                                 .child(
                                     div()
                                         .text_xs()
                                         .text_color(Palette::text_muted())
-                                        .text_center()
                                         .child(desc),
                                 ),
                         )
-                        // Apple 原生等宽双按钮（左：取消 Esc，右：关闭会话 Enter）
+                        // 底部操作栏（与 About 弹层统一风格）
                         .child(
                             div()
-                                .w_full()
-                                .pt_1()
+                                .px_4()
+                                .py(px(10.))
+                                .bg(rgb(0x11141f))
+                                .border_t_1()
+                                .border_color(Palette::border_subtle())
                                 .flex()
-                                .gap_2()
+                                .items_center()
+                                .justify_between()
                                 .child(
                                     div()
-                                        .id("cancel-close-sess")
-                                        .flex_1()
-                                        .h(px(30.))
-                                        .cursor_pointer()
-                                        .rounded(px(7.))
-                                        .bg(subtle_btn_bg)
-                                        .border_1()
-                                        .border_color(subtle_row_sep)
-                                        .hover(|s| s.bg(subtle_btn_hover))
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .text_xs()
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(Palette::text_primary())
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.dismiss_modals(cx);
-                                        }))
-                                        .child("取消"),
+                                        .text_size(px(11.))
+                                        .text_color(Palette::text_muted())
+                                        .child("Esc 取消 · ↵ 确认"),
                                 )
                                 .child(
                                     div()
-                                        .id("confirm-close-sess")
-                                        .flex_1()
-                                        .h(px(30.))
-                                        .cursor_pointer()
-                                        .rounded(px(7.))
-                                        .bg(rgb(0xff453a))
-                                        .hover(|s| s.bg(rgb(0xff5b51)))
                                         .flex()
                                         .items_center()
-                                        .justify_center()
-                                        .text_xs()
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(rgb(0xffffff))
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.confirm_close_session(cx);
-                                        }))
-                                        .child("关闭会话"),
+                                        .gap_2()
+                                        .child(
+                                            div()
+                                                .id("cancel-close-sess")
+                                                .h(px(28.))
+                                                .px_3()
+                                                .cursor_pointer()
+                                                .rounded(px(7.))
+                                                .bg(Palette::bg_card())
+                                                .border_1()
+                                                .border_color(Palette::border_subtle())
+                                                .hover(|s| s.bg(Palette::bg_active()))
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .text_xs()
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(Palette::text_primary())
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.dismiss_modals(cx);
+                                                }))
+                                                .child("取消"),
+                                        )
+                                        .child(
+                                            div()
+                                                .id("confirm-close-sess")
+                                                .h(px(28.))
+                                                .px_3()
+                                                .cursor_pointer()
+                                                .rounded(px(7.))
+                                                .bg(danger_bg)
+                                                .border_1()
+                                                .border_color(danger_border)
+                                                .hover(|s| s.bg(danger_hover))
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .text_xs()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(rgb(0xff7b72))
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.confirm_close_session(cx);
+                                                }))
+                                                .child("关闭会话"),
+                                        ),
                                 ),
                         ),
                 )
