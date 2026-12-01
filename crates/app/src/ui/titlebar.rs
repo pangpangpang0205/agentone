@@ -67,12 +67,13 @@ pub fn render_titlebar(view: &WorkbenchView, cx: &mut Context<WorkbenchView>) ->
                 .w_full()
                 .pr_3()
                 .gap_3()
-                // 左侧区：`⎇ main *`
+                // 左侧区：macOS 风格 Toggle Sidebar 按钮 + `⎇ main *`
                 .child(
                     div()
                         .flex()
                         .items_center()
-                        .gap_2()
+                        .gap(px(10.))
+                        .child(render_sidebar_toggle_button(is_sidebar_open, cx))
                         .child(
                             div()
                                 .flex()
@@ -306,35 +307,118 @@ pub fn render_titlebar(view: &WorkbenchView, cx: &mut Context<WorkbenchView>) ->
                                 }))
                                 .child("▤"),
                         )
-                        .child(
-                            div()
-                                .id("tb-toggle-sidebar")
-                                .cursor_pointer()
-                                .w(px(24.))
-                                .h(px(24.))
-                                .rounded(px(5.))
-                                .bg(if is_sidebar_open {
-                                    Palette::bg_active()
-                                } else {
-                                    gpui_kit::transparent_black()
-                                })
-                                .hover(|s| s.bg(Palette::bg_card()))
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .text_xs()
-                                .text_color(if is_sidebar_open {
-                                    Palette::accent_primary()
-                                } else {
-                                    Palette::text_muted()
-                                })
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.toggle_sidebar(cx);
-                                }))
-                                .child("◧"),
-                        ),
                 ),
         )
+}
+
+struct SidebarTooltip;
+
+impl Render for SidebarTooltip {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .px(px(9.))
+            .py(px(4.))
+            .rounded(px(6.))
+            .bg(rgb(0x21242d))
+            .border_1()
+            .border_color(Palette::border_subtle())
+            .shadow_md()
+            .text_xs()
+            .text_color(Palette::text_primary())
+            .child("Toggle Sidebar (⌃⌘S)")
+    }
+}
+
+/// 仿 macOS / Gemini 顶栏左侧圆形 Toggle Sidebar 按钮（带矢量 sidebar.left 图标与悬停提示）。
+fn render_sidebar_toggle_button(
+    is_sidebar_open: bool,
+    cx: &mut Context<WorkbenchView>,
+) -> impl IntoElement {
+    let mut glass_bg: Hsla = rgb(0xffffff).into();
+    glass_bg.a = if is_sidebar_open { 0.08 } else { 0.0 };
+    let mut glass_hover: Hsla = rgb(0xffffff).into();
+    glass_hover.a = 0.14;
+    let mut glass_border: Hsla = rgb(0xffffff).into();
+    glass_border.a = if is_sidebar_open { 0.14 } else { 0.0 };
+    let mut glass_border_hover: Hsla = rgb(0xffffff).into();
+    glass_border_hover.a = 0.24;
+
+    let icon_color = if is_sidebar_open {
+        Palette::text_primary()
+    } else {
+        Palette::text_muted()
+    };
+
+    div()
+        .id("tb-toggle-sidebar")
+        .cursor_pointer()
+        .w(px(26.))
+        .h(px(26.))
+        .rounded_full()
+        .bg(glass_bg)
+        .border_1()
+        .border_color(glass_border)
+        .hover(move |s| s.bg(glass_hover).border_color(glass_border_hover))
+        .flex()
+        .items_center()
+        .justify_center()
+        .tooltip(|_window, cx| cx.new(|_| SidebarTooltip).into())
+        .on_click(cx.listener(|this, _, _, cx| {
+            this.toggle_sidebar(cx);
+        }))
+        .child(render_sidebar_icon(is_sidebar_open, icon_color))
+}
+
+/// 矢量绘制 macOS `sidebar.left` 图标（圆角外框 + 左侧分栏线）。
+fn render_sidebar_icon(is_open: bool, color: Hsla) -> impl IntoElement {
+    canvas(
+        move |_bounds, _window, _cx| (is_open, color),
+        move |bounds, (is_open, color), window, _cx| {
+            let ox: f32 = bounds.origin.x.into();
+            let oy: f32 = bounds.origin.y.into();
+            let w: f32 = bounds.size.width.into();
+            let h: f32 = bounds.size.height.into();
+
+            // 外框（圆角矩形描边）
+            window.paint_quad(
+                outline(
+                    Bounds::new(point(px(ox), px(oy)), size(px(w), px(h))),
+                    color,
+                    BorderStyle::Solid,
+                )
+                .border_widths(px(1.35))
+                .corner_radii(px(3.2)),
+            );
+
+            // 侧边栏展开时给左侧栏加一层极柔和的微亮填充
+            let split_x = ox + (w * 0.36).round();
+            if is_open {
+                let mut fill_col = color;
+                fill_col.a *= 0.22;
+                window.paint_quad(
+                    fill(
+                        Bounds::new(
+                            point(px(ox + 1.5), px(oy + 1.5)),
+                            size(px((split_x - ox - 1.5).max(1.0)), px((h - 3.0).max(1.0))),
+                        ),
+                        fill_col,
+                    )
+                    .corner_radii(px(1.6)),
+                );
+            }
+
+            // 左侧分栏竖线
+            window.paint_quad(fill(
+                Bounds::new(
+                    point(px(split_x - 0.65), px(oy + 1.5)),
+                    size(px(1.3), px((h - 3.0).max(1.0))),
+                ),
+                color,
+            ));
+        },
+    )
+    .w(px(14.))
+    .h(px(12.))
 }
 
 fn capsule_divider() -> impl IntoElement {

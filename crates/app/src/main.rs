@@ -212,6 +212,9 @@ fn main() {
                     MenuItem::action("Copy", workbench_terminal::CopySelection),
                     MenuItem::action("Paste", workbench_terminal::PasteClipboard),
                 ]),
+                Menu::new("View").items([
+                    MenuItem::action("Toggle Sidebar", ToggleSidebar),
+                ]),
             ]);
             cx.bind_keys([
                 KeyBinding::new("cmd-q", Quit, None),
@@ -219,6 +222,7 @@ fn main() {
                 KeyBinding::new("cmd-g", OpenGeminiBridge, None),
                 KeyBinding::new("cmd-shift-g", SendToGeminiApp, None),
                 KeyBinding::new("cmd-b", ToggleSidebar, None),
+                KeyBinding::new("ctrl-cmd-s", ToggleSidebar, None),
                 KeyBinding::new("cmd-o", ToggleDiff, None),
                 KeyBinding::new("cmd-m", ToggleMatrix, None),
                 KeyBinding::new("cmd-d", ToggleDashboard, None),
