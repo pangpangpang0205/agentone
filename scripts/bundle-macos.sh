@@ -6,7 +6,8 @@ export PATH="/opt/homebrew/bin:/usr/local/bin:$PATH"
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 APP_NAME="Agentone"
 BUNDLE_ID="dev.agentone.app"
-VERSION="0.1.0"
+VERSION="${APP_VERSION:-0.1.0}"
+CARGO_TARGET="${CARGO_TARGET:-}"
 DIST_DIR="$ROOT_DIR/dist"
 APP_BUNDLE="$DIST_DIR/${APP_NAME}.app"
 CONTENTS_DIR="$APP_BUNDLE/Contents"
@@ -15,7 +16,13 @@ RES_DIR="$CONTENTS_DIR/Resources"
 
 echo "[1/4] Compiling release binary..."
 cd "$ROOT_DIR"
-cargo build --release -p agentone
+if [[ -n "$CARGO_TARGET" ]]; then
+  cargo build --release -p agentone --target "$CARGO_TARGET"
+  BIN_PATH="$ROOT_DIR/target/${CARGO_TARGET}/release/agentone"
+else
+  cargo build --release -p agentone
+  BIN_PATH="$ROOT_DIR/target/release/agentone"
+fi
 
 echo "[2/4] Generating macOS AppIcon.icns..."
 TMP_ICON_DIR="$(mktemp -d)"
@@ -121,7 +128,7 @@ PYEOF
 rm -rf "$TMP_ICON_DIR"
 
 echo "[3/4] Assembling ${APP_BUNDLE}..."
-cp "$ROOT_DIR/target/release/agentone" "$MACOS_DIR/$APP_NAME"
+cp "$BIN_PATH" "$MACOS_DIR/$APP_NAME"
 chmod +x "$MACOS_DIR/$APP_NAME"
 
 cat > "$CONTENTS_DIR/Info.plist" <<EOF
