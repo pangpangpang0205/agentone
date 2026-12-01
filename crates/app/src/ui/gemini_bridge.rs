@@ -479,14 +479,15 @@ fn render_toggle_row(
         )
 }
 
-/// 右下角轻量状态提示条（自动消失）。
+/// 左下角轻量状态提示条（自动消失，避免被右侧 Gemini 窗口遮挡）。
 pub fn render_toast(view: &WorkbenchView) -> Option<AnyElement> {
     let msg = view.toast_message.as_ref()?;
     Some(
         div()
             .absolute()
-            .right(px(16.))
+            .left(px(16.))
             .bottom(px(16.))
+            .max_w(px(520.))
             .px_3()
             .py(px(8.))
             .rounded(px(8.))
@@ -503,6 +504,7 @@ pub fn render_toast(view: &WorkbenchView) -> Option<AnyElement> {
                 div()
                     .w(px(7.))
                     .h(px(7.))
+                    .flex_shrink_0()
                     .rounded_full()
                     .bg(Palette::accent_primary()),
             )

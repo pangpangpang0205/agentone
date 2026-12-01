@@ -14,8 +14,8 @@ use workbench_core::agent::status::{
     play_soft_notification_sound,
 };
 use workbench_core::gemini_bridge::{
-    HandoffContext, HandoffOptions, SnapOutcome, build_handoff_markdown, is_gemini_app_installed,
-    launch_or_focus_gemini_app, snap_side_by_side, write_project_handoff_file,
+    GEMINI_BUNDLE_ID, HandoffContext, HandoffOptions, build_handoff_markdown,
+    is_gemini_app_installed, launch_or_focus_gemini_app, write_project_handoff_file,
 };
 use workbench_core::git::GitWatcher;
 use workbench_core::git::worktree::{create_session_worktree, remove_session_worktree};
@@ -915,23 +915,47 @@ impl WorkbenchView {
 
     pub fn snap_gemini_side_by_side(&mut self, cx: &mut Context<Self>) {
         self.dismiss_modals(cx);
-        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
-            let outcome = cx
-                .background_executor()
-                .spawn(async { snap_side_by_side(0.50) })
-                .await;
-            let _ = this.update(cx, |view, cx| match outcome {
-                SnapOutcome::Snapped => view.show_toast("已与 Gemini App 左右对半分屏 (50 / 50)", 3200, cx),
-                SnapOutcome::NeedsAccessibilityPermission => view.show_toast(
-                    "已唤起 Gemini；如需自动分屏请在「系统设置 → 隐私与安全性 → 辅助功能」授权 Agentone",
-                    5500,
-                    cx,
-                ),
-                SnapOutcome::GeminiNotRunning => view.show_toast("已启动 Gemini，窗口就绪后可再次点击分屏", 3500, cx),
-                SnapOutcome::Failed(e) => view.show_toast(format!("分屏失败：{e}"), 4500, cx),
-            });
-        })
-        .detach();
+        #[cfg(target_os = "macos")]
+        {
+            let right_rect = match crate::macos_window::snap_agentone_left_half() {
+                Ok(r) => r,
+                Err(err) => {
+                    self.show_toast(format!("Agentone 分屏失败：{err}"), 4500, cx);
+                    return;
+                }
+            };
+            // 若尚未授信，在主线程弹出系统「辅助功能」授权引导
+            let _ = crate::macos_window::check_accessibility_trusted(true);
+            cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+                let outcome = cx
+                    .background_executor()
+                    .spawn(async move {
+                        crate::macos_window::snap_gemini_to_ax_rect(GEMINI_BUNDLE_ID, right_rect)
+                    })
+                    .await;
+                let _ = this.update(cx, |view, cx| match outcome {
+                    crate::macos_window::GeminiSnapResult::Snapped => {
+                        view.show_toast("已与 Gemini App 左右对半分屏 (50 / 50)", 3200, cx)
+                    }
+                    crate::macos_window::GeminiSnapResult::NeedsAccessibilityPermission => {
+                        view.show_toast(
+                            "Agentone 已贴左半屏；请先在「系统设置 → 隐私与安全性 → 辅助功能」移除旧 Agentone 后重新勾选，再点一次分屏",
+                            6500,
+                            cx,
+                        )
+                    }
+                    crate::macos_window::GeminiSnapResult::GeminiNotRunning => view.show_toast(
+                        "Agentone 已贴左半屏并启动 Gemini，窗口就绪后再点一次分屏即可",
+                        3800,
+                        cx,
+                    ),
+                    crate::macos_window::GeminiSnapResult::Failed(e) => {
+                        view.show_toast(format!("Agentone 已贴左半屏，但 {e}"), 5000, cx)
+                    }
+                });
+            })
+            .detach();
+        }
     }
 
     pub fn toggle_new_session_worktree(&mut self, cx: &mut Context<Self>) {

@@ -1,4 +1,6 @@
 mod assets;
+#[cfg(target_os = "macos")]
+mod macos_window;
 mod state;
 mod theme;
 mod ui;

@@ -155,12 +155,26 @@ cat > "$CONTENTS_DIR/Info.plist" <<EOF
   <true/>
   <key>NSSupportsAutomaticGraphicsSwitching</key>
   <true/>
+  <key>NSAppleEventsUsageDescription</key>
+  <string>Agentone 需要使用 macOS 窗口控制能力与原生 Gemini App 左右分屏。</string>
 </dict>
 </plist>
 EOF
 
-echo "[4/4] Ad-hoc codesigning ${APP_BUNDLE}..."
-codesign --force --deep --sign - "$APP_BUNDLE"
+SIGN_IDENTITY="${CODESIGN_IDENTITY:-}"
+if [[ -z "$SIGN_IDENTITY" ]]; then
+  if security find-identity -v -p codesigning 2>/dev/null | grep -Fq '"Agentone Local Dev"'; then
+    SIGN_IDENTITY="Agentone Local Dev"
+  fi
+fi
+
+if [[ -n "$SIGN_IDENTITY" ]]; then
+  echo "[4/4] Codesigning ${APP_BUNDLE} with identity '${SIGN_IDENTITY}'..."
+  codesign --force --deep --sign "$SIGN_IDENTITY" "$APP_BUNDLE"
+else
+  echo "[4/4] Ad-hoc codesigning ${APP_BUNDLE}..."
+  codesign --force --deep --sign - "$APP_BUNDLE"
+fi
 
 echo "DONE: ${APP_BUNDLE}"
 ls -lh "$MACOS_DIR/$APP_NAME" "$RES_DIR/AppIcon.icns"
