@@ -8,6 +8,7 @@ use anyhow::Result;
 use flume::{Receiver, Sender};
 use gpui_kit::{Hsla, Rgba, rgb};
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use workbench_core::pty::{PtyConfig, PtyHandle};
@@ -108,7 +109,7 @@ pub struct GridSnapshot {
     pub display_offset: usize,
 }
 
-/// 线程安全的终端状态封装（alacritty_terminal + portable-pty + 16ms 合批节流）。
+/// 线程安全的终端状态封装（alacritty_terminal + portable-pty + 16ms 合批节流 + 快照版本缓存）。
 pub struct TerminalState {
     term: Arc<Mutex<Term<EventProxy>>>,
     pty: Arc<PtyHandle>,
@@ -117,6 +118,8 @@ pub struct TerminalState {
     rows: Mutex<usize>,
     selection: Mutex<Option<SelectionRange>>,
     throughput_samples: Arc<Mutex<VecDeque<(Instant, usize)>>>,
+    generation: Arc<AtomicU64>,
+    cached_snapshot: Mutex<Option<(u64, Arc<GridSnapshot>)>>,
 }
 
 impl TerminalState {
@@ -159,6 +162,8 @@ impl TerminalState {
         let throughput_samples: Arc<Mutex<VecDeque<(Instant, usize)>>> =
             Arc::new(Mutex::new(VecDeque::with_capacity(128)));
         let tp_bg = Arc::clone(&throughput_samples);
+        let generation = Arc::new(AtomicU64::new(1));
+        let gen_bg = Arc::clone(&generation);
         std::thread::Builder::new()
             .name("term-vte-parser".to_string())
             .spawn(move || {
@@ -184,6 +189,7 @@ impl TerminalState {
                                     parser.advance(&mut *guard, &more);
                                 }
                             }
+                            gen_bg.fetch_add(1, Ordering::Release);
                             if let Ok(mut tp) = tp_bg.lock() {
                                 let now = Instant::now();
                                 tp.push_back((now, total_bytes));
@@ -225,7 +231,14 @@ impl TerminalState {
             rows: Mutex::new(rows),
             selection: Mutex::new(None),
             throughput_samples,
+            generation,
+            cached_snapshot: Mutex::new(None),
         })
+    }
+
+    /// 每次终端网格/选区/滚动发生变化时递增，供 UI 跳过无变化帧的快照与文本解析。
+    pub fn generation(&self) -> u64 {
+        self.generation.load(Ordering::Acquire)
     }
 
     pub fn dirty_receiver(&self) -> Receiver<()> {
@@ -253,6 +266,7 @@ impl TerminalState {
         if let Ok(mut term) = self.term.lock() {
             term.resize(TermSize { cols, rows });
         }
+        self.generation.fetch_add(1, Ordering::Release);
         let _ = self.pty.resize(cols as u16, rows as u16);
     }
 
@@ -263,19 +277,28 @@ impl TerminalState {
         if let Ok(mut term) = self.term.lock() {
             term.scroll_display(Scroll::Delta(delta));
         }
+        self.generation.fetch_add(1, Ordering::Release);
     }
 
     pub fn scroll_to_bottom(&self) {
+        let mut scrolled = false;
         if let Ok(mut term) = self.term.lock()
             && term.grid().display_offset() > 0
         {
             term.scroll_display(Scroll::Bottom);
+            scrolled = true;
+        }
+        if scrolled {
+            self.generation.fetch_add(1, Ordering::Release);
         }
     }
 
     pub fn set_selection(&self, sel: Option<SelectionRange>) {
-        if let Ok(mut g) = self.selection.lock() {
+        if let Ok(mut g) = self.selection.lock()
+            && *g != sel
+        {
             *g = sel;
+            self.generation.fetch_add(1, Ordering::Release);
         }
     }
 
@@ -448,13 +471,21 @@ impl TerminalState {
             .join("\n")
     }
 
-    pub fn snapshot_grid(&self) -> GridSnapshot {
+    pub fn snapshot_grid(&self) -> Arc<GridSnapshot> {
+        let cur_gen = self.generation();
+        if let Ok(cache) = self.cached_snapshot.lock()
+            && let Some((cached_gen, ref snap)) = *cache
+            && cached_gen == cur_gen
+        {
+            return Arc::clone(snap);
+        }
+
         let cols = *self.cols.lock().unwrap();
         let rows = *self.rows.lock().unwrap();
         let sel = self.selection();
 
         let Ok(term) = self.term.lock() else {
-            return GridSnapshot {
+            return Arc::new(GridSnapshot {
                 cols,
                 rows,
                 lines: vec![Vec::new(); rows],
@@ -462,7 +493,7 @@ impl TerminalState {
                 cursor_col: 0,
                 cursor_visible: false,
                 display_offset: 0,
-            };
+            });
         };
 
         let content = term.renderable_content();
@@ -535,7 +566,7 @@ impl TerminalState {
         let _ = default_fg;
         let _ = (Column(0), Line(0));
 
-        GridSnapshot {
+        let snap = Arc::new(GridSnapshot {
             cols,
             rows,
             lines,
@@ -543,7 +574,11 @@ impl TerminalState {
             cursor_col,
             cursor_visible,
             display_offset,
+        });
+        if let Ok(mut cache) = self.cached_snapshot.lock() {
+            *cache = Some((cur_gen, Arc::clone(&snap)));
         }
+        snap
     }
 }
 

@@ -45,3 +45,7 @@ chrono = { version = "0.4", features = ["serde"] }
 # Workspace 内部 crate
 workbench-core = { path = "crates/core" }
 workbench-terminal = { path = "crates/terminal" }
+
+[profile.release]
+lto = "thin"
+strip = "symbols"

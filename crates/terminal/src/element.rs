@@ -1,7 +1,10 @@
 use crate::input::TerminalView;
 use crate::state::{DEFAULT_BG_HEX, GridSnapshot, TerminalState};
 use gpui_kit::*;
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
+
+const MAX_GLYPH_CACHE_ENTRIES: usize = 512;
 
 /// 缓存渲染后的单元格尺寸与光标屏幕坐标（供鼠标选区与 macOS IME 候选框定位使用）。
 #[derive(Debug, Clone, Copy)]
@@ -23,11 +26,135 @@ impl Default for TerminalLayoutMetrics {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct GlyphCacheKey {
+    ch: char,
+    fg_bits: [u32; 4],
+    bold: bool,
+    italic: bool,
+    underline: bool,
+}
+
+impl GlyphCacheKey {
+    fn new(ch: char, fg: Hsla, bold: bool, italic: bool, underline: bool) -> Self {
+        Self {
+            ch,
+            fg_bits: [fg.h.to_bits(), fg.s.to_bits(), fg.l.to_bits(), fg.a.to_bits()],
+            bold,
+            italic,
+            underline,
+        }
+    }
+}
+
+/// 终端渲染缓存：避免每帧重复构造 Font、测算 cell_width 与重复排版非 ASCII / 宽字符。
+pub struct TerminalRenderCache {
+    base_font: Font,
+    cached_font_size: Option<Pixels>,
+    cached_cell_width: Pixels,
+    glyph_cache: HashMap<GlyphCacheKey, Arc<ShapedLine>>,
+}
+
+impl Default for TerminalRenderCache {
+    fn default() -> Self {
+        Self {
+            base_font: Font {
+                family: "Menlo".into(),
+                features: FontFeatures::default(),
+                fallbacks: Some(FontFallbacks::from_fonts(vec![
+                    "JetBrains Mono".to_string(),
+                    "SF Mono".to_string(),
+                    "PingFang SC".to_string(),
+                ])),
+                weight: FontWeight::NORMAL,
+                style: FontStyle::Normal,
+            },
+            cached_font_size: None,
+            cached_cell_width: px(8.0),
+            glyph_cache: HashMap::with_capacity(128),
+        }
+    }
+}
+
+impl TerminalRenderCache {
+    fn cell_width_and_font(&mut self, font_size: Pixels, window: &Window) -> (Pixels, Font) {
+        if self.cached_font_size != Some(font_size) {
+            let probe_run = TextRun {
+                len: 1,
+                font: self.base_font.clone(),
+                color: rgb(0xe6eaf2).into(),
+                background_color: None,
+                underline: None,
+                strikethrough: None,
+            };
+            let shaped_m =
+                window
+                    .text_system()
+                    .shape_line("M".into(), font_size, &[probe_run], None);
+            let cw: f32 = shaped_m.width.into();
+            self.cached_cell_width = px(cw.max(7.2));
+            self.cached_font_size = Some(font_size);
+            self.glyph_cache.clear();
+        }
+        (self.cached_cell_width, self.base_font.clone())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn shape_single_glyph(
+        &mut self,
+        ch: char,
+        fg: Hsla,
+        bold: bool,
+        italic: bool,
+        underline: bool,
+        font_size: Pixels,
+        window: &Window,
+    ) -> Arc<ShapedLine> {
+        let key = GlyphCacheKey::new(ch, fg, bold, italic, underline);
+        if let Some(hit) = self.glyph_cache.get(&key) {
+            return Arc::clone(hit);
+        }
+        if self.glyph_cache.len() >= MAX_GLYPH_CACHE_ENTRIES {
+            self.glyph_cache.clear();
+        }
+        let mut font = self.base_font.clone();
+        if bold {
+            font.weight = FontWeight::BOLD;
+        }
+        if italic {
+            font.style = FontStyle::Italic;
+        }
+        let mut buf = [0u8; 4];
+        let s = ch.encode_utf8(&mut buf);
+        let run = TextRun {
+            len: s.len(),
+            font,
+            color: fg,
+            background_color: None,
+            underline: underline.then_some(UnderlineStyle {
+                thickness: px(1.),
+                color: Some(fg),
+                wavy: false,
+            }),
+            strikethrough: None,
+        };
+        let shaped = Arc::new(window.text_system().shape_line(
+            SharedString::from(s.to_string()),
+            font_size,
+            &[run],
+            None,
+        ));
+        self.glyph_cache.insert(key, Arc::clone(&shaped));
+        shaped
+    }
+}
+
 pub struct TerminalElement {
     view: Entity<TerminalView>,
     focus_handle: FocusHandle,
     state: Arc<TerminalState>,
     metrics: Arc<Mutex<TerminalLayoutMetrics>>,
+    render_cache: Arc<Mutex<TerminalRenderCache>>,
     marked_text: String,
     focused: bool,
     font_size: Pixels,
@@ -39,6 +166,7 @@ impl TerminalElement {
         focus_handle: FocusHandle,
         state: Arc<TerminalState>,
         metrics: Arc<Mutex<TerminalLayoutMetrics>>,
+        render_cache: Arc<Mutex<TerminalRenderCache>>,
         marked_text: String,
         focused: bool,
     ) -> Self {
@@ -47,6 +175,7 @@ impl TerminalElement {
             focus_handle,
             state,
             metrics,
+            render_cache,
             marked_text,
             focused,
             font_size: px(13.0),
@@ -55,7 +184,7 @@ impl TerminalElement {
 }
 
 pub struct TerminalPrepaintState {
-    snapshot: GridSnapshot,
+    snapshot: Arc<GridSnapshot>,
     cell_width: Pixels,
     line_height: Pixels,
     base_font: Font,
@@ -95,32 +224,11 @@ impl Element for TerminalElement {
         window: &mut Window,
         _cx: &mut App,
     ) -> Self::PrepaintState {
-        let base_font = Font {
-            family: "Menlo".into(),
-            features: FontFeatures::default(),
-            fallbacks: Some(FontFallbacks::from_fonts(vec![
-                "JetBrains Mono".to_string(),
-                "SF Mono".to_string(),
-                "PingFang SC".to_string(),
-            ])),
-            weight: FontWeight::NORMAL,
-            style: FontStyle::Normal,
-        };
-
-        let probe_run = TextRun {
-            len: 1,
-            font: base_font.clone(),
-            color: rgb(0xe6eaf2).into(),
-            background_color: None,
-            underline: None,
-            strikethrough: None,
-        };
-        let shaped_m =
-            window
-                .text_system()
-                .shape_line("M".into(), self.font_size, &[probe_run], None);
-        let cw: f32 = shaped_m.width.into();
-        let cell_width = px(cw.max(7.2));
+        let (cell_width, base_font) = self
+            .render_cache
+            .lock()
+            .map(|mut cache| cache.cell_width_and_font(self.font_size, window))
+            .unwrap_or_else(|_| (px(8.0), TerminalRenderCache::default().base_font));
         let line_height = px(f32::from(self.font_size) * 1.48);
 
         let pad_x = 12.0f32;
@@ -181,6 +289,8 @@ impl Element for TerminalElement {
         let origin_y = bounds.origin.y + pad_y;
         let cw = prepaint.cell_width;
         let lh = prepaint.line_height;
+
+        let mut cache_guard = self.render_cache.lock().ok();
 
         // 2. 按行合批绘制背景矩形 + 连续相同样式文本 Run
         for (row_idx, row_cells) in prepaint.snapshot.lines.iter().enumerate() {
@@ -295,9 +405,7 @@ impl Element for TerminalElement {
                     expected_col = cell.col + 1;
                     continue;
                 }
-                // 宽字符（CJK / 全角符号）或非 ASCII 字符会走 fallback 字体（如 PingFang SC），
-                // 其字形 advance width 与等宽网格（1x/2x cell_width）不一致；按单元格单独定位绘制，
-                // 避免累计横向偏移导致光标向右漂移。
+                // 宽字符（CJK / 全角符号）或非 ASCII 字符按单元格单独定位绘制，并复用字形排版缓存
                 if cell.wide || !cell.ch.is_ascii() {
                     if !text_buf.is_empty() {
                         flush_run(
@@ -310,32 +418,44 @@ impl Element for TerminalElement {
                             cx,
                         );
                     }
-                    let mut font = prepaint.base_font.clone();
-                    if cell.bold {
-                        font.weight = FontWeight::BOLD;
-                    }
-                    if cell.italic {
-                        font.style = FontStyle::Italic;
-                    }
-                    let ch_str = cell.ch.to_string();
-                    let run = TextRun {
-                        len: ch_str.len(),
-                        font,
-                        color: cell.fg,
-                        background_color: None,
-                        underline: cell.underline.then_some(UnderlineStyle {
-                            thickness: px(1.),
-                            color: Some(cell.fg),
-                            wavy: false,
-                        }),
-                        strikethrough: None,
+                    let shaped = if let Some(cache) = cache_guard.as_deref_mut() {
+                        cache.shape_single_glyph(
+                            cell.ch,
+                            cell.fg,
+                            cell.bold,
+                            cell.italic,
+                            cell.underline,
+                            self.font_size,
+                            window,
+                        )
+                    } else {
+                        let mut font = prepaint.base_font.clone();
+                        if cell.bold {
+                            font.weight = FontWeight::BOLD;
+                        }
+                        if cell.italic {
+                            font.style = FontStyle::Italic;
+                        }
+                        let ch_str = cell.ch.to_string();
+                        let run = TextRun {
+                            len: ch_str.len(),
+                            font,
+                            color: cell.fg,
+                            background_color: None,
+                            underline: cell.underline.then_some(UnderlineStyle {
+                                thickness: px(1.),
+                                color: Some(cell.fg),
+                                wavy: false,
+                            }),
+                            strikethrough: None,
+                        };
+                        Arc::new(window.text_system().shape_line(
+                            SharedString::from(ch_str),
+                            self.font_size,
+                            &[run],
+                            None,
+                        ))
                     };
-                    let shaped = window.text_system().shape_line(
-                        SharedString::from(ch_str),
-                        self.font_size,
-                        &[run],
-                        None,
-                    );
                     let span_cols = if cell.wide { 2.0 } else { 1.0 };
                     let slot_w = f32::from(cw) * span_cols;
                     let dx = ((slot_w - f32::from(shaped.width)) * 0.5).max(0.0);

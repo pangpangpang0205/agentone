@@ -4,6 +4,9 @@ use crate::ui::provider_icon::{render_provider_badge, render_provider_icon};
 use gpui_kit::component::input::Input;
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 use workbench_core::model::{AgentKind, Project, SessionStatus};
 
 /// 左侧边栏（默认 272px，复刻参考图：居中 One 品牌区、Dashboard/Matrix 切换、项目卡片与树形 L 连接线）。
@@ -30,8 +33,8 @@ pub fn render_sidebar(view: &WorkbenchView, cx: &mut Context<WorkbenchView>) -> 
         .border_color(Palette::border_subtle())
         .flex()
         .flex_col()
-        // 1. 顶部居中品牌区（带动态炫光极光 + 扫光束，点击打开科技感 About 页）
-        .child(render_brand_glare_header(view.glare_phase, cx))
+        // 1. 顶部居中品牌区（独立局部重绘实体，点击打开科技感 About 页）
+        .child(view.brand_glare.clone())
         // 2. 快捷视图切换行（Dashboard / Matrix N · ⌘M）
         .child(
             div()
@@ -249,10 +252,58 @@ pub fn render_sidebar(view: &WorkbenchView, cx: &mut Context<WorkbenchView>) -> 
         )
 }
 
+/// 独立的左上角品牌炫光实体：仅自身局部重绘，不触发根视图重建；窗口失焦时自动暂停。
+pub struct BrandGlareView {
+    phase: f32,
+    window_active: Arc<AtomicBool>,
+    parent: WeakEntity<WorkbenchView>,
+}
+
+impl BrandGlareView {
+    pub fn new(parent: WeakEntity<WorkbenchView>, cx: &mut Context<Self>) -> Self {
+        let window_active = Arc::new(AtomicBool::new(true));
+        let active_bg = Arc::clone(&window_active);
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| loop {
+            let is_active = active_bg.load(Ordering::Relaxed);
+            let wait = if is_active {
+                Duration::from_millis(50)
+            } else {
+                Duration::from_millis(250)
+            };
+            cx.background_executor().timer(wait).await;
+            if !active_bg.load(Ordering::Relaxed) {
+                continue;
+            }
+            let res = this.update(cx, |view, cx| {
+                view.phase = (view.phase + 0.085) % (std::f32::consts::TAU * 64.0);
+                cx.notify();
+            });
+            if res.is_err() {
+                break;
+            }
+        })
+        .detach();
+
+        Self {
+            phase: 0.0,
+            window_active,
+            parent,
+        }
+    }
+}
+
+impl Render for BrandGlareView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.window_active
+            .store(window.is_window_active(), Ordering::Relaxed);
+        render_brand_glare_header(self.phase, cx)
+    }
+}
+
 /// 左上角动态炫光品牌区（极光流光 + 斜向高光扫光 + 底边呼吸光脉，点击打开科技感 About 页）。
 fn render_brand_glare_header(
     phase: f32,
-    cx: &mut Context<WorkbenchView>,
+    cx: &mut Context<BrandGlareView>,
 ) -> impl IntoElement {
     // 随相位轻微呼吸的 `»` 标志亮色
     let pulse = (phase * 1.1).sin() * 0.5 + 0.5;
@@ -274,7 +325,9 @@ fn render_brand_glare_header(
         .justify_center()
         .gap(px(2.))
         .on_click(cx.listener(|this, _, _, cx| {
-            this.open_about_modal(cx);
+            let _ = this.parent.update(cx, |view, cx| {
+                view.open_about_modal(cx);
+            });
         }))
         // 底层动态炫光 Canvas（Metal GPU 绘制）
         .child(

@@ -1,5 +1,5 @@
 use crate::clipboard;
-use crate::element::{TerminalElement, TerminalLayoutMetrics};
+use crate::element::{TerminalElement, TerminalLayoutMetrics, TerminalRenderCache};
 use crate::state::{GridPos, SelectionRange, TerminalState};
 use anyhow::Result;
 use gpui_kit::prelude::FluentBuilder;
@@ -103,6 +103,7 @@ pub fn encode_keystroke(ks: &Keystroke, app_cursor: bool) -> Option<Vec<u8>> {
 pub struct TerminalView {
     state: Arc<TerminalState>,
     metrics: Arc<Mutex<TerminalLayoutMetrics>>,
+    render_cache: Arc<Mutex<TerminalRenderCache>>,
     focus_handle: FocusHandle,
     frame_interval_ms: Arc<AtomicU64>,
     marked_text: String,
@@ -123,23 +124,17 @@ impl TerminalView {
         let frame_interval_ms = Arc::new(AtomicU64::new(16));
         let interval_bg = Arc::clone(&frame_interval_ms);
 
-        // 监听后台合批脏信号并触发 GPUI 局部重绘（支持非聚焦格动态降频）
+        // 事件驱动监听后台脏信号（空闲时零唤醒；收到输出后再按 frame_interval_ms 合并帧）
         cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
-            loop {
+            while dirty_rx.recv_async().await.is_ok() {
+                while dirty_rx.try_recv().is_ok() {}
+                if this.update(cx, |_, cx| cx.notify()).is_err() {
+                    break;
+                }
                 let ms = interval_bg.load(Ordering::Relaxed).clamp(16, 250);
                 cx.background_executor()
                     .timer(Duration::from_millis(ms))
                     .await;
-                let mut got = false;
-                while dirty_rx.try_recv().is_ok() {
-                    got = true;
-                }
-                if !got {
-                    continue;
-                }
-                if this.update(cx, |_, cx| cx.notify()).is_err() {
-                    break;
-                }
             }
         })
         .detach();
@@ -147,6 +142,7 @@ impl TerminalView {
         Ok(Self {
             state,
             metrics: Arc::new(Mutex::new(TerminalLayoutMetrics::default())),
+            render_cache: Arc::new(Mutex::new(TerminalRenderCache::default())),
             focus_handle: cx.focus_handle(),
             frame_interval_ms,
             marked_text: String::new(),
@@ -530,6 +526,7 @@ impl Render for TerminalView {
                 self.focus_handle.clone(),
                 Arc::clone(&self.state),
                 Arc::clone(&self.metrics),
+                Arc::clone(&self.render_cache),
                 self.marked_text.clone(),
                 focused,
             ))

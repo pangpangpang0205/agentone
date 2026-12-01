@@ -4,6 +4,9 @@ use crate::ui::provider_icon::render_provider_icon;
 use gpui_kit::component::TitleBar;
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 use workbench_core::model::{AgentKind, SessionStatus};
 
 /// 顶部一体化标题栏（高度 38px：左 `branch*` + 中一体化遥测胶囊 + 右 CPU Sparkline / MEM / 图标）。
@@ -544,6 +547,52 @@ pub fn render_sparkline(values: Vec<f32>, width: Pixels, height: Pixels) -> impl
     )
     .w(width)
     .h(height)
+}
+
+/// 独立的顶栏流光动画实体：仅自身 20fps 局部重绘，不触发根视图重建；窗口失焦时自动暂停。
+pub struct TitlebarGlowView {
+    phase: f32,
+    window_active: Arc<AtomicBool>,
+}
+
+impl TitlebarGlowView {
+    pub fn new(cx: &mut Context<Self>) -> Self {
+        let window_active = Arc::new(AtomicBool::new(true));
+        let active_bg = Arc::clone(&window_active);
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| loop {
+            let is_active = active_bg.load(Ordering::Relaxed);
+            let wait = if is_active {
+                Duration::from_millis(50)
+            } else {
+                Duration::from_millis(250)
+            };
+            cx.background_executor().timer(wait).await;
+            if !active_bg.load(Ordering::Relaxed) {
+                continue;
+            }
+            let res = this.update(cx, |view, cx| {
+                view.phase = (view.phase + 0.085) % (std::f32::consts::TAU * 64.0);
+                cx.notify();
+            });
+            if res.is_err() {
+                break;
+            }
+        })
+        .detach();
+
+        Self {
+            phase: 0.0,
+            window_active,
+        }
+    }
+}
+
+impl Render for TitlebarGlowView {
+    fn render(&mut self, window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        self.window_active
+            .store(window.is_window_active(), Ordering::Relaxed);
+        render_titlebar_flow_glow(self.phase)
+    }
 }
 
 /// 顶栏底边炫酷流光特效（非阻塞叠加层，中心精确对齐 38px 标题栏底线）。

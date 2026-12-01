@@ -1,3 +1,5 @@
+use crate::ui::sidebar::BrandGlareView;
+use crate::ui::titlebar::TitlebarGlowView;
 use chrono::{DateTime, Utc};
 use gpui_kit::component::input::InputState;
 use gpui_kit::*;
@@ -97,11 +99,18 @@ pub struct WorkbenchView {
     pub gemini_app_installed: bool,
     /// 交接给 Gemini App 的上下文打包开关。
     pub gemini_handoff_opts: HandoffOptions,
-    /// 右下角轻量提示条文本与过期时间戳。
+    /// 左下角轻量提示条文本与过期时间戳。
     pub toast_message: Option<String>,
     pub toast_expires_at_ms: i64,
-    /// 左上角炫光与 About 星轨的连续动画相位（弧度）。
+    /// 仅在 About 弹层打开时推进的星轨动画相位（弧度）。
     pub glare_phase: f32,
+    /// 独立局部重绘的顶栏流光与侧边栏品牌炫光子实体（避免触发根视图 20fps 重建）。
+    pub titlebar_glow: Entity<TitlebarGlowView>,
+    pub brand_glare: Entity<BrandGlareView>,
+    /// 缓存上次已解析的活跃终端 `(session_id, generation)`，空闲终端跳过重复 `visible_text()` 扫描。
+    last_parsed_terminal_gen: Option<(String, u64)>,
+    /// 缓存各会话上次「需要人工介入」检测对应的终端 `generation`，避免静止终端重复扫描。
+    last_attention_gen: HashMap<String, (u64, bool)>,
 }
 
 impl WorkbenchView {
@@ -173,7 +182,7 @@ impl WorkbenchView {
                     if let Ok(mut guard) = active_parents_bg.lock() {
                         *guard = parents;
                     }
-                    std::thread::sleep(Duration::from_millis(700));
+                    std::thread::sleep(Duration::from_millis(1500));
                 }
             });
 
@@ -260,58 +269,81 @@ impl WorkbenchView {
                     if check_status && view.refresh_session_statuses(&parents_snapshot, cx) {
                         changed = true;
                     }
-                    // 每 600ms 从当前活跃终端可视文本与 PTY 吞吐率实时提取 Model / Effort / 5h&7d Limit / t/s
+                    // 仅当活跃终端内容发生变化、有实时吞吐变化或新日志快照到达时才提取文本并解析，避免空闲重复加锁扫描
                     if check_status
                         && let Some(term_entity) = view.active_terminal()
                     {
                         let ts = term_entity.read(cx).terminal_state();
-                        let screen_text = ts.visible_text();
+                        let cur_gen = ts.generation();
                         let live_tps = ts.live_tokens_per_sec();
-                        let mut parsed = parse_usage_from_terminal_text(&screen_text, live_tps);
-                        if let Some(ref log_usage) = usage_snapshot {
-                            // 本地日志的累计 Token 与估算费用更准确，优先采纳，其余字段由终端实时解析补全
-                            if log_usage.total_tokens.is_some() {
-                                parsed.total_tokens = log_usage.total_tokens;
+                        let active_id_owned = view.active_session_id.clone().unwrap_or_default();
+                        let gen_changed = view
+                            .last_parsed_terminal_gen
+                            .as_ref()
+                            .is_none_or(|(sid, g)| sid != &active_id_owned || *g != cur_gen);
+                        let tps_changed = live_tps != view.active_usage.tokens_per_sec;
+
+                        if gen_changed || usage_snapshot.is_some() || tps_changed {
+                            if gen_changed {
+                                view.last_parsed_terminal_gen = Some((active_id_owned.clone(), cur_gen));
                             }
-                            if log_usage.estimated_cost_usd.is_some() {
-                                parsed.estimated_cost_usd = log_usage.estimated_cost_usd;
+                            let screen_text = if gen_changed {
+                                Some(ts.visible_text())
+                            } else {
+                                None
+                            };
+                            let mut parsed = if let Some(ref text) = screen_text {
+                                parse_usage_from_terminal_text(text, live_tps)
+                            } else {
+                                let mut kept = view.active_usage.clone();
+                                kept.tokens_per_sec = live_tps;
+                                kept
+                            };
+                            if let Some(ref log_usage) = usage_snapshot {
+                                // 本地日志的累计 Token 与估算费用更准确，优先采纳，其余字段由终端实时解析补全
+                                if log_usage.total_tokens.is_some() {
+                                    parsed.total_tokens = log_usage.total_tokens;
+                                }
+                                if log_usage.estimated_cost_usd.is_some() {
+                                    parsed.estimated_cost_usd = log_usage.estimated_cost_usd;
+                                }
+                                parsed.merge_fallback(log_usage);
+                            } else {
+                                // 保留之前已解析到的持久 Token/费用/模型字段，避免切换瞬间闪烁
+                                let mut prev_keep = view.active_usage.clone();
+                                prev_keep.tokens_per_sec = None;
+                                parsed.merge_fallback(&prev_keep);
                             }
-                            parsed.merge_fallback(log_usage);
-                        } else {
-                            // 保留之前已解析到的持久 Token/费用/模型字段，避免切换瞬间闪烁
-                            let mut prev_keep = view.active_usage.clone();
-                            prev_keep.tokens_per_sec = None;
-                            parsed.merge_fallback(&prev_keep);
-                        }
-                        if parsed != view.active_usage {
-                            view.active_usage = parsed.clone();
-                            changed = true;
-                        }
-                        // 将探测到的真实模型与首条提问语义标题同步到左侧会话行
-                        if let Some(active_id) = view.active_session_id.clone()
-                            && let Some(sess) =
-                                view.sessions.iter_mut().find(|s| s.id == active_id)
-                        {
-                            if let Some(ref model_name) = parsed.model {
-                                let display_model = match &parsed.effort {
-                                    Some(eff) => {
-                                        format!("{}-{}", model_name, eff.to_ascii_lowercase())
+                            if parsed != view.active_usage {
+                                view.active_usage = parsed.clone();
+                                changed = true;
+                            }
+                            // 将探测到的真实模型与首条提问语义标题同步到左侧会话行
+                            if let Some(sess) =
+                                view.sessions.iter_mut().find(|s| s.id == active_id_owned)
+                            {
+                                if let Some(ref model_name) = parsed.model {
+                                    let display_model = match &parsed.effort {
+                                        Some(eff) => {
+                                            format!("{}-{}", model_name, eff.to_ascii_lowercase())
+                                        }
+                                        None => model_name.clone(),
+                                    };
+                                    if sess.model.as_deref() != Some(display_model.as_str()) {
+                                        sess.model = Some(display_model);
+                                        changed = true;
                                     }
-                                    None => model_name.clone(),
-                                };
-                                if sess.model.as_deref() != Some(display_model.as_str()) {
-                                    sess.model = Some(display_model);
+                                }
+                                if let Some(ref text) = screen_text
+                                    && is_auto_replaceable_title(&sess.title)
+                                    && let Some(inferred) =
+                                        infer_session_title_from_terminal(text)
+                                {
+                                    sess.title = inferred;
+                                    sess.updated_at = Utc::now();
+                                    let _ = view.store.upsert_session(sess);
                                     changed = true;
                                 }
-                            }
-                            if is_auto_replaceable_title(&sess.title)
-                                && let Some(inferred) =
-                                    infer_session_title_from_terminal(&screen_text)
-                            {
-                                sess.title = inferred;
-                                sess.updated_at = Utc::now();
-                                let _ = view.store.upsert_session(sess);
-                                changed = true;
                             }
                         }
                     } else if let Some(usage) = usage_snapshot
@@ -331,6 +363,10 @@ impl WorkbenchView {
             }
         })
         .detach();
+
+        let titlebar_glow = cx.new(TitlebarGlowView::new);
+        let self_weak = cx.entity().downgrade();
+        let brand_glare = cx.new(|cx| BrandGlareView::new(self_weak, cx));
 
         let mut view = Self {
             store,
@@ -372,6 +408,10 @@ impl WorkbenchView {
             toast_message: None,
             toast_expires_at_ms: 0,
             glare_phase: 0.0,
+            titlebar_glow,
+            brand_glare,
+            last_parsed_terminal_gen: None,
+            last_attention_gen: HashMap::new(),
         };
 
         // 后台异步探测本机 Gemini.app，不阻塞主线程启动
@@ -387,14 +427,22 @@ impl WorkbenchView {
         })
         .detach();
 
-        // 轻量 20fps 流光动画心跳（顶栏流光始终可见，持续推进相位）
+        // 仅在 About 弹层打开时推进星轨相位；关闭时完全不触发根视图重绘
         cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| loop {
-            cx.background_executor()
-                .timer(Duration::from_millis(50))
-                .await;
+            let about_open = this
+                .read_with(cx, |view, _| view.show_about_modal)
+                .unwrap_or(false);
+            let wait = if about_open {
+                Duration::from_millis(50)
+            } else {
+                Duration::from_millis(250)
+            };
+            cx.background_executor().timer(wait).await;
             let res = this.update(cx, |view, cx| {
-                view.glare_phase = (view.glare_phase + 0.085) % (std::f32::consts::TAU * 64.0);
-                cx.notify();
+                if view.show_about_modal {
+                    view.glare_phase = (view.glare_phase + 0.085) % (std::f32::consts::TAU * 64.0);
+                    cx.notify();
+                }
             });
             if res.is_err() {
                 break;
@@ -431,8 +479,20 @@ impl WorkbenchView {
                 log_event_ms: None,
             };
             let mut next_status = evaluate_session_status(probe, active_parents);
-            if next_status == SessionStatus::Ready && detect_needs_attention(&st.visible_text()) {
-                next_status = SessionStatus::NeedsAttention;
+            if next_status == SessionStatus::Ready {
+                let cur_gen = st.generation();
+                let needs_attention = match self.last_attention_gen.get(&session.id) {
+                    Some(&(cached_gen, cached_val)) if cached_gen == cur_gen => cached_val,
+                    _ => {
+                        let detected = detect_needs_attention(&st.visible_text());
+                        self.last_attention_gen
+                            .insert(session.id.clone(), (cur_gen, detected));
+                        detected
+                    }
+                };
+                if needs_attention {
+                    next_status = SessionStatus::NeedsAttention;
+                }
             }
 
             let tracker = self
