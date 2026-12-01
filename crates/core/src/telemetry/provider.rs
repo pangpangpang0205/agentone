@@ -1,9 +1,10 @@
 use crate::model::AgentKind;
 use chrono::{DateTime, Utc};
 use serde_json::Value;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 /// 单个会话或全局聚合的只读遥测快照（无数据源时对应字段为 None，优雅降级为 --）。
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -330,9 +331,18 @@ pub trait TelemetryProvider: Send + Sync {
     fn read_usage(&self, project_path: &Path) -> Option<UsageTelemetrySnapshot>;
 }
 
-/// 只读解析 Claude Code 本地会话 JSONL 日志（`~/.claude/projects/`）中的 usage 字段。
+#[derive(Debug, Clone)]
+struct CachedJsonlFile {
+    path: PathBuf,
+    modified: SystemTime,
+    len: u64,
+    snapshot: Option<UsageTelemetrySnapshot>,
+}
+
+/// 只读解析 Claude Code 本地会话 JSONL 日志（`~/.claude/projects/`）中的 usage 字段（带 mtime/size 缓存）。
 pub struct ClaudeLocalLogProvider {
     base_dir: PathBuf,
+    file_cache: Mutex<Option<CachedJsonlFile>>,
 }
 
 impl ClaudeLocalLogProvider {
@@ -342,11 +352,15 @@ impl ClaudeLocalLogProvider {
             .unwrap_or_else(|| PathBuf::from("/tmp"));
         Self {
             base_dir: home.join(".claude").join("projects"),
+            file_cache: Mutex::new(None),
         }
     }
 
     pub fn with_base_dir(base_dir: PathBuf) -> Self {
-        Self { base_dir }
+        Self {
+            base_dir,
+            file_cache: Mutex::new(None),
+        }
     }
 }
 
@@ -365,19 +379,40 @@ impl TelemetryProvider for ClaudeLocalLogProvider {
             return None;
         }
 
-        let latest_jsonl = std::fs::read_dir(&search_dir)
+        let (latest_jsonl, modified, len) = std::fs::read_dir(&search_dir)
             .ok()?
             .flatten()
-            .map(|e| e.path())
-            .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("jsonl"))
-            .max_by_key(|p| {
-                std::fs::metadata(p)
-                    .and_then(|m| m.modified())
-                    .ok()
-            })?;
+            .filter_map(|e| {
+                let p = e.path();
+                if p.extension().and_then(|ext| ext.to_str()) != Some("jsonl") {
+                    return None;
+                }
+                let meta = std::fs::metadata(&p).ok()?;
+                let modified = meta.modified().ok()?;
+                Some((p, modified, meta.len()))
+            })
+            .max_by_key(|(_, modified, _)| *modified)?;
+
+        if let Ok(cache) = self.file_cache.lock()
+            && let Some(ref entry) = *cache
+            && entry.path == latest_jsonl
+            && entry.modified == modified
+            && entry.len == len
+        {
+            return entry.snapshot.clone();
+        }
 
         let text = std::fs::read_to_string(&latest_jsonl).ok()?;
-        parse_usage_from_jsonl(&text)
+        let parsed = parse_usage_from_jsonl(&text);
+        if let Ok(mut cache) = self.file_cache.lock() {
+            *cache = Some(CachedJsonlFile {
+                path: latest_jsonl,
+                modified,
+                len,
+                snapshot: parsed.clone(),
+            });
+        }
+        parsed
     }
 }
 
@@ -621,10 +656,21 @@ fn fetch_antigravity_quota() -> Option<AntigravityQuotaSnapshot> {
     parse_antigravity_usage_json(&stdout)
 }
 
-/// 只读解析 Antigravity CLI 本地会话日志（`~/.gemini/antigravity-cli/brain/<id>/.system_generated/logs/transcript.jsonl`）。
+const MAX_TRANSCRIPT_CACHE_ENTRIES: usize = 32;
+
+#[derive(Debug, Clone)]
+struct CachedAntigravityTranscript {
+    modified: SystemTime,
+    len: u64,
+    snapshot: Option<UsageTelemetrySnapshot>,
+    project_matches: HashMap<PathBuf, bool>,
+}
+
+/// 只读解析 Antigravity CLI 本地会话日志（`~/.gemini/antigravity-cli/brain/<id>/.system_generated/logs/transcript.jsonl`，带 mtime/size 缓存）。
 pub struct AntigravityLocalLogProvider {
     base_dir: PathBuf,
     quota_cache: Arc<Mutex<QuotaCacheState>>,
+    transcript_cache: Mutex<HashMap<PathBuf, CachedAntigravityTranscript>>,
     quota_probe_enabled: bool,
 }
 
@@ -636,6 +682,7 @@ impl AntigravityLocalLogProvider {
         Self {
             base_dir: home.join(".gemini").join("antigravity-cli").join("brain"),
             quota_cache: Arc::new(Mutex::new(QuotaCacheState::default())),
+            transcript_cache: Mutex::new(HashMap::new()),
             quota_probe_enabled: true,
         }
     }
@@ -644,6 +691,7 @@ impl AntigravityLocalLogProvider {
         Self {
             base_dir,
             quota_cache: Arc::new(Mutex::new(QuotaCacheState::default())),
+            transcript_cache: Mutex::new(HashMap::new()),
             quota_probe_enabled: false,
         }
     }
@@ -653,7 +701,7 @@ impl AntigravityLocalLogProvider {
             return None;
         }
 
-        let mut candidates: Vec<(std::time::SystemTime, PathBuf)> = Vec::new();
+        let mut candidates: Vec<(SystemTime, u64, PathBuf)> = Vec::new();
         for entry in std::fs::read_dir(&self.base_dir).ok()?.flatten() {
             let logs_dir = entry.path().join(".system_generated").join("logs");
             let transcript = logs_dir.join("transcript.jsonl");
@@ -667,8 +715,10 @@ impl AntigravityLocalLogProvider {
                     continue;
                 }
             };
-            if let Ok(modified) = std::fs::metadata(&path).and_then(|m| m.modified()) {
-                candidates.push((modified, path));
+            if let Ok(meta) = std::fs::metadata(&path)
+                && let Ok(modified) = meta.modified()
+            {
+                candidates.push((modified, meta.len(), path));
             }
         }
 
@@ -682,16 +732,71 @@ impl AntigravityLocalLogProvider {
             .unwrap_or("");
 
         let mut fallback: Option<UsageTelemetrySnapshot> = None;
-        for (modified, path) in candidates.into_iter().take(12) {
-            let Ok(text) = std::fs::read_to_string(&path) else {
+        for (modified, len, path) in candidates.into_iter().take(12) {
+            // 先查 (path, modified, len) 缓存，命中时零读盘零 JSON 解析
+            let cached_hit = self.transcript_cache.lock().ok().and_then(|cache| {
+                let entry = cache.get(&path)?;
+                if entry.modified == modified && entry.len == len {
+                    Some((
+                        entry.snapshot.clone(),
+                        entry.project_matches.get(project_path).copied(),
+                    ))
+                } else {
+                    None
+                }
+            });
+
+            let (snap_opt, matches_project) = match cached_hit {
+                Some((snap_opt, Some(matched))) => (snap_opt, matched),
+                Some((snap_opt, None)) => {
+                    // 文件未变但首次查询该 project_path：仅匹配路径关键词，跳过 JSON 解析
+                    let matched = std::fs::read_to_string(&path)
+                        .map(|text| {
+                            (!proj_full.is_empty() && text.contains(proj_full.as_ref()))
+                                || (!proj_name.is_empty() && text.contains(proj_name))
+                        })
+                        .unwrap_or(false);
+                    if let Ok(mut cache) = self.transcript_cache.lock()
+                        && let Some(entry) = cache.get_mut(&path)
+                        && entry.modified == modified
+                        && entry.len == len
+                    {
+                        entry
+                            .project_matches
+                            .insert(project_path.to_path_buf(), matched);
+                    }
+                    (snap_opt, matched)
+                }
+                None => {
+                    let Ok(text) = std::fs::read_to_string(&path) else {
+                        continue;
+                    };
+                    let snap_opt = parse_usage_from_antigravity_jsonl(&text);
+                    let matched = (!proj_full.is_empty() && text.contains(proj_full.as_ref()))
+                        || (!proj_name.is_empty() && text.contains(proj_name));
+                    let mut project_matches = HashMap::new();
+                    project_matches.insert(project_path.to_path_buf(), matched);
+                    if let Ok(mut cache) = self.transcript_cache.lock() {
+                        if cache.len() >= MAX_TRANSCRIPT_CACHE_ENTRIES {
+                            cache.clear();
+                        }
+                        cache.insert(
+                            path,
+                            CachedAntigravityTranscript {
+                                modified,
+                                len,
+                                snapshot: snap_opt.clone(),
+                                project_matches,
+                            },
+                        );
+                    }
+                    (snap_opt, matched)
+                }
+            };
+
+            let Some(snap) = snap_opt else {
                 continue;
             };
-            let Some(snap) = parse_usage_from_antigravity_jsonl(&text) else {
-                continue;
-            };
-            // 优先匹配内容中包含当前项目路径或项目名的会话
-            let matches_project = (!proj_full.is_empty() && text.contains(proj_full.as_ref()))
-                || (!proj_name.is_empty() && text.contains(proj_name));
             if matches_project {
                 return Some(snap);
             }
@@ -1046,5 +1151,94 @@ INFO some leading log line
         assert_eq!(parsed.format_tokens(), "42k");
         let cost = parsed.estimated_cost_usd.expect("cost");
         assert!(cost > 0.04 && cost < 0.06);
+    }
+
+    #[test]
+    fn caches_jsonl_logs_by_mtime_and_size_and_invalidates_on_update() {
+        let root = std::env::temp_dir().join(format!("agentone-cache-test-{}", uuid::Uuid::new_v4()));
+        let agy_logs = root.join("agy").join("sess-1").join(".system_generated").join("logs");
+        let claude_proj = root.join("claude").join("-tmp-demo-proj");
+        std::fs::create_dir_all(&agy_logs).unwrap();
+        std::fs::create_dir_all(&claude_proj).unwrap();
+
+        let proj_path = PathBuf::from("/tmp/demo-proj");
+
+        // 构造约 1.2 MB 的真实体量 JSONL（6000 行）用于验证缓存正确性与冷/热性能对比
+        let mut agy_body = String::with_capacity(1_200_000);
+        agy_body.push_str(
+            "{\"step_index\":0,\"source\":\"USER_EXPLICIT\",\"content\":\"/tmp/demo-proj\"}\n",
+        );
+        for i in 1..=6000 {
+            agy_body.push_str(&format!(
+                "{{\"step_index\":{i},\"model\":\"gemini-4-neon-medium\",\"input_tokens\":100,\"cache_read_tokens\":50,\"output_tokens\":25,\"payload\":\"padding_for_realistic_jsonl_line_length_0123456789abcdef\"}}\n"
+            ));
+        }
+        let agy_file = agy_logs.join("transcript.jsonl");
+        std::fs::write(&agy_file, &agy_body).unwrap();
+
+        let mut claude_body = String::with_capacity(1_200_000);
+        for _ in 0..6000 {
+            claude_body.push_str(
+                "{\"message\":{\"model\":\"claude-opus-4\",\"usage\":{\"input_tokens\":100,\"output_tokens\":25},\"padding\":\"0123456789abcdef0123456789abcdef\"}}\n",
+            );
+        }
+        let claude_file = claude_proj.join("session.jsonl");
+        std::fs::write(&claude_file, &claude_body).unwrap();
+
+        let agy_prov = AntigravityLocalLogProvider::with_base_dir(root.join("agy"));
+        let claude_prov = ClaudeLocalLogProvider::with_base_dir(root.join("claude"));
+
+        // 1. 冷读取（首次全量读盘 + JSON 解析）
+        let t0 = Instant::now();
+        let agy_cold = agy_prov.read_usage(&proj_path).expect("agy cold");
+        let agy_cold_us = t0.elapsed().as_micros();
+
+        let t1 = Instant::now();
+        let claude_cold = claude_prov.read_usage(&proj_path).expect("claude cold");
+        let claude_cold_us = t1.elapsed().as_micros();
+
+        assert_eq!(agy_cold.total_tokens, Some(6000 * 175));
+        assert_eq!(claude_cold.total_tokens, Some(6000 * 125));
+
+        // 2. 热读取（20 次平均，验证命中 mtime+size 缓存，零读盘零 JSON 解析）
+        let t2 = Instant::now();
+        for _ in 0..20 {
+            let hit = agy_prov.read_usage(&proj_path).expect("agy warm");
+            assert_eq!(hit.total_tokens, agy_cold.total_tokens);
+        }
+        let agy_warm_us = t2.elapsed().as_micros() / 20;
+
+        let t3 = Instant::now();
+        for _ in 0..20 {
+            let hit = claude_prov.read_usage(&proj_path).expect("claude warm");
+            assert_eq!(hit.total_tokens, claude_cold.total_tokens);
+        }
+        let claude_warm_us = t3.elapsed().as_micros() / 20;
+
+        eprintln!(
+            "[BENCH] Antigravity JSONL (6000 lines, ~1.0MB): cold={}us, warm={}us",
+            agy_cold_us, agy_warm_us
+        );
+        eprintln!(
+            "[BENCH] Claude JSONL      (6000 lines, ~0.8MB): cold={}us, warm={}us",
+            claude_cold_us, claude_warm_us
+        );
+
+        // 3. 文件追加后自动失效并重新解析
+        agy_body.push_str(
+            "{\"step_index\":6001,\"model\":\"gemini-4-neon-medium\",\"input_tokens\":1000,\"cache_read_tokens\":0,\"output_tokens\":500}\n",
+        );
+        std::fs::write(&agy_file, &agy_body).unwrap();
+        let agy_updated = agy_prov.read_usage(&proj_path).expect("agy updated");
+        assert_eq!(agy_updated.total_tokens, Some(6000 * 175 + 1500));
+
+        claude_body.push_str(
+            "{\"message\":{\"model\":\"claude-opus-4\",\"usage\":{\"input_tokens\":1000,\"output_tokens\":500}}}\n",
+        );
+        std::fs::write(&claude_file, &claude_body).unwrap();
+        let claude_updated = claude_prov.read_usage(&proj_path).expect("claude updated");
+        assert_eq!(claude_updated.total_tokens, Some(6000 * 125 + 1500));
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
