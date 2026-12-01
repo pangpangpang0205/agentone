@@ -247,6 +247,40 @@ pub fn render_titlebar(view: &WorkbenchView, cx: &mut Context<WorkbenchView>) ->
                         .child(capsule_divider())
                         .child(
                             div()
+                                .id("tb-gemini-bridge")
+                                .cursor_pointer()
+                                .h(px(24.))
+                                .px(px(8.))
+                                .rounded(px(6.))
+                                .bg(if view.show_gemini_bridge_modal {
+                                    Palette::bg_active()
+                                } else {
+                                    Palette::bg_card()
+                                })
+                                .border_1()
+                                .border_color(if view.show_gemini_bridge_modal {
+                                    Palette::border_active()
+                                } else {
+                                    Palette::border_subtle()
+                                })
+                                .hover(|s| {
+                                    s.bg(Palette::bg_active())
+                                        .border_color(Palette::border_active())
+                                })
+                                .flex()
+                                .items_center()
+                                .gap(px(5.))
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(Palette::text_primary())
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.toggle_gemini_bridge_modal(cx);
+                                }))
+                                .child(render_provider_icon(AgentKind::GeminiCli, 12.))
+                                .child("Gemini"),
+                        )
+                        .child(
+                            div()
                                 .id("tb-toggle-diff")
                                 .cursor_pointer()
                                 .w(px(24.))
@@ -426,4 +460,138 @@ pub fn render_sparkline(values: Vec<f32>, width: Pixels, height: Pixels) -> impl
     )
     .w(width)
     .h(height)
+}
+
+/// 顶栏底边炫酷流光特效（非阻塞叠加层，中心精确对齐 38px 标题栏底线）。
+pub fn render_titlebar_flow_glow(phase: f32) -> impl IntoElement {
+    div()
+        .absolute()
+        .top(px(26.))
+        .left_0()
+        .right_0()
+        .h(px(24.))
+        .child(
+            canvas(
+                move |_bounds, _window, _cx| phase,
+                move |bounds, phase, window, _cx| {
+                    let ox: f32 = bounds.origin.x.into();
+                    let oy: f32 = bounds.origin.y.into();
+                    let w: f32 = bounds.size.width.into();
+                    let h: f32 = bounds.size.height.into();
+                    if w <= 1.0 {
+                        return;
+                    }
+                    let cy = oy + h * 0.5;
+
+                    // 1. 极微弱的全局底线微光，增强科技质感
+                    let mut base_line: Hsla = rgb(0x56d4dd).into();
+                    base_line.a = 0.07;
+                    window.paint_quad(fill(
+                        Bounds::new(point(px(ox), px(cy - 0.5)), size(px(w), px(1.0))),
+                        base_line,
+                    ));
+
+                    // 绘制单束带柔光晕与渐隐光刃的流光彗星
+                    let mut paint_beam = |center_x: f32,
+                                      beam_w: f32,
+                                      intensity: f32,
+                                      primary_hex: u32,
+                                      aura_hex: u32| {
+                        if intensity <= 0.01 {
+                            return;
+                        }
+                        let half_w = beam_w * 0.5;
+                        if center_x + half_w < ox || center_x - half_w > ox + w {
+                            return;
+                        }
+
+                        // 多层垂直柔光晕（向标题栏底部与下方内容区柔和扩散）
+                        let bloom_layers: [(f32, f32, f32, u32); 4] = [
+                            (1.00, 18.0, 0.042, aura_hex),
+                            (0.76, 11.0, 0.085, primary_hex),
+                            (0.54, 5.4, 0.16, primary_hex),
+                            (0.34, 2.6, 0.28, 0x79e8f0),
+                        ];
+                        for (w_ratio, bh, alpha, hex) in bloom_layers {
+                            let lw = beam_w * w_ratio;
+                            let mut c: Hsla = rgb(hex).into();
+                            c.a = alpha * intensity;
+                            window.paint_quad(
+                                fill(
+                                    Bounds::new(
+                                        point(px(center_x - lw * 0.5), px(cy - bh * 0.5)),
+                                        size(px(lw), px(bh)),
+                                    ),
+                                    c,
+                                )
+                                .corner_radii(px(bh * 0.5)),
+                            );
+                        }
+
+                        // 24 段钟形渐隐激光核心（两端平滑归零，中心极亮白青）
+                        let core_w = beam_w * 0.74;
+                        let segs = 24usize;
+                        let seg_w = core_w / segs as f32;
+                        let start_x = center_x - core_w * 0.5;
+                        for i in 0..segs {
+                            let u = ((i as f32 + 0.5) / segs as f32) * 2.0 - 1.0;
+                            let falloff = (1.0 - u * u).max(0.0);
+                            let weight = falloff * falloff;
+                            if weight <= 0.01 {
+                                continue;
+                            }
+                            let sx = start_x + i as f32 * seg_w;
+                            if sx + seg_w < ox || sx > ox + w {
+                                continue;
+                            }
+                            let mut c: Hsla = if weight > 0.62 {
+                                rgb(0xe8ffff).into()
+                            } else {
+                                rgb(primary_hex).into()
+                            };
+                            c.a = (0.88 * weight * intensity).clamp(0.0, 1.0);
+                            window.paint_quad(fill(
+                                Bounds::new(
+                                    point(px(sx), px(cy - 0.75)),
+                                    size(px(seg_w + 0.6), px(1.5)),
+                                ),
+                                c,
+                            ));
+                        }
+
+                        // 中心高光瞬闪点
+                        let glint_w = (beam_w * 0.09).clamp(16.0, 32.0);
+                        let mut glint: Hsla = rgb(0xffffff).into();
+                        glint.a = 0.72 * intensity;
+                        window.paint_quad(
+                            fill(
+                                Bounds::new(
+                                    point(px(center_x - glint_w * 0.5), px(cy - 1.0)),
+                                    size(px(glint_w), px(2.0)),
+                                ),
+                                glint,
+                            )
+                            .corner_radii(px(1.0)),
+                        );
+                    };
+
+                    // 主流光束：电光青（#56d4dd + 靛蓝外晕），平稳左→右扫掠
+                    let beam1_w = (w * 0.34).clamp(240.0, 440.0);
+                    let t1 = (phase * 0.13) % 1.0;
+                    let span1 = w + beam1_w * 0.7;
+                    let x1 = (ox - beam1_w * 0.35) + t1 * span1;
+                    let env1 = (std::f32::consts::PI * t1).sin().powf(0.45);
+                    paint_beam(x1, beam1_w, env1, 0x56d4dd, 0x3b82f6);
+
+                    // 次流光束：半周期错位（#39c5cf + 极光紫外晕），保证全程无空窗期
+                    let beam2_w = (w * 0.26).clamp(180.0, 340.0);
+                    let t2 = (phase * 0.13 + 0.5) % 1.0;
+                    let span2 = w + beam2_w * 0.7;
+                    let x2 = (ox - beam2_w * 0.35) + t2 * span2;
+                    let env2 = (std::f32::consts::PI * t2).sin().powf(0.5) * 0.52;
+                    paint_beam(x2, beam2_w, env2, 0x39c5cf, 0x8b5cf6);
+                },
+            )
+            .size_full(),
+        )
 }

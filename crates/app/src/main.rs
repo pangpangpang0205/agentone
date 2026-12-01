@@ -15,6 +15,8 @@ gpui_kit::actions!(
     [
         Quit,
         OpenAbout,
+        OpenGeminiBridge,
+        SendToGeminiApp,
         ToggleSidebar,
         ToggleDiff,
         ToggleMatrix,
@@ -64,7 +66,8 @@ impl Render for WorkbenchView {
         let modal_open = self.agent_picker_project_id.is_some()
             || self.confirm_close_session_id.is_some()
             || self.rename_session_id.is_some()
-            || self.show_about_modal;
+            || self.show_about_modal
+            || self.show_gemini_bridge_modal;
         if self.pending_focus_modal && modal_open {
             self.pending_focus_modal = false;
             window.focus(&self.modal_focus_handle, cx);
@@ -91,7 +94,8 @@ impl Render for WorkbenchView {
                 let any_modal = this.agent_picker_project_id.is_some()
                     || this.confirm_close_session_id.is_some()
                     || this.rename_session_id.is_some()
-                    || this.show_about_modal;
+                    || this.show_about_modal
+                    || this.show_gemini_bridge_modal;
                 if any_modal && event.keystroke.key == "escape" {
                     this.dismiss_modals(cx);
                     cx.stop_propagation();
@@ -103,6 +107,12 @@ impl Render for WorkbenchView {
             }))
             .on_action(cx.listener(|this, _: &OpenAbout, _, cx| {
                 this.open_about_modal(cx);
+            }))
+            .on_action(cx.listener(|this, _: &OpenGeminiBridge, _, cx| {
+                this.toggle_gemini_bridge_modal(cx);
+            }))
+            .on_action(cx.listener(|this, _: &SendToGeminiApp, _, cx| {
+                this.copy_context_and_open_gemini(cx);
             }))
             .on_action(cx.listener(|this, _: &ToggleSidebar, _, cx| {
                 this.toggle_sidebar(cx);
@@ -138,6 +148,8 @@ impl Render for WorkbenchView {
             .on_action(cx.listener(|this, _: &ConfirmModal, _, cx| {
                 if this.confirm_close_session_id.is_some() {
                     this.confirm_close_session(cx);
+                } else if this.show_gemini_bridge_modal {
+                    this.copy_context_and_open_gemini(cx);
                 } else if this.show_about_modal {
                     this.dismiss_modals(cx);
                 }
@@ -153,11 +165,19 @@ impl Render for WorkbenchView {
                     })
                     .child(ui::workspace::render_workspace(self, cx)),
             )
+            .child(ui::titlebar::render_titlebar_flow_glow(self.glare_phase))
             .when_some(ui::sidebar::render_modals(self, cx), |el, modal| {
                 el.child(modal)
             })
             .when_some(ui::about::render_about_modal(self, cx), |el, modal| {
                 el.child(modal)
+            })
+            .when_some(
+                ui::gemini_bridge::render_gemini_bridge_modal(self, cx),
+                |el, modal| el.child(modal),
+            )
+            .when_some(ui::gemini_bridge::render_toast(self), |el, toast| {
+                el.child(toast)
             })
     }
 }
@@ -181,6 +201,9 @@ fn main() {
                 Menu::new("Agentone").items([
                     MenuItem::action("About Agentone", OpenAbout),
                     MenuItem::separator(),
+                    MenuItem::action("Gemini App 联动", OpenGeminiBridge),
+                    MenuItem::action("复制上下文并切换 Gemini App", SendToGeminiApp),
+                    MenuItem::separator(),
                     MenuItem::action("Quit Agentone", Quit),
                 ]),
                 Menu::new("Edit").items([
@@ -191,6 +214,8 @@ fn main() {
             cx.bind_keys([
                 KeyBinding::new("cmd-q", Quit, None),
                 KeyBinding::new("cmd-,", OpenAbout, None),
+                KeyBinding::new("cmd-g", OpenGeminiBridge, None),
+                KeyBinding::new("cmd-shift-g", SendToGeminiApp, None),
                 KeyBinding::new("cmd-b", ToggleSidebar, None),
                 KeyBinding::new("cmd-o", ToggleDiff, None),
                 KeyBinding::new("cmd-m", ToggleMatrix, None),

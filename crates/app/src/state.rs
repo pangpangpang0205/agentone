@@ -13,6 +13,10 @@ use workbench_core::agent::status::{
     infer_session_title_from_terminal, is_auto_replaceable_title, new_process_scanner,
     play_soft_notification_sound,
 };
+use workbench_core::gemini_bridge::{
+    HandoffContext, HandoffOptions, SnapOutcome, build_handoff_markdown, is_gemini_app_installed,
+    launch_or_focus_gemini_app, snap_side_by_side, write_project_handoff_file,
+};
 use workbench_core::git::GitWatcher;
 use workbench_core::git::worktree::{create_session_worktree, remove_session_worktree};
 use workbench_core::model::{
@@ -87,6 +91,15 @@ pub struct WorkbenchView {
     pub session_task_trackers: HashMap<String, SessionTaskTracker>,
     /// 是否打开科技感 About Agentone 弹层。
     pub show_about_modal: bool,
+    /// 是否打开原生 Gemini App 联动协同面板。
+    pub show_gemini_bridge_modal: bool,
+    /// 本机是否已检测到原生 Gemini.app。
+    pub gemini_app_installed: bool,
+    /// 交接给 Gemini App 的上下文打包开关。
+    pub gemini_handoff_opts: HandoffOptions,
+    /// 右下角轻量提示条文本与过期时间戳。
+    pub toast_message: Option<String>,
+    pub toast_expires_at_ms: i64,
     /// 左上角炫光与 About 星轨的连续动画相位（弧度）。
     pub glare_phase: f32,
 }
@@ -230,6 +243,12 @@ impl WorkbenchView {
 
                 let updated = this.update(cx, |view, cx| {
                     let mut changed = false;
+                    if view.toast_message.is_some()
+                        && Utc::now().timestamp_millis() >= view.toast_expires_at_ms
+                    {
+                        view.toast_message = None;
+                        changed = true;
+                    }
                     for st in git_updates {
                         view.git_statuses.insert(st.project_id.clone(), st);
                         changed = true;
@@ -347,19 +366,35 @@ impl WorkbenchView {
             unread_sessions: HashSet::new(),
             session_task_trackers: HashMap::new(),
             show_about_modal: false,
+            show_gemini_bridge_modal: false,
+            gemini_app_installed: false,
+            gemini_handoff_opts: HandoffOptions::default(),
+            toast_message: None,
+            toast_expires_at_ms: 0,
             glare_phase: 0.0,
         };
 
-        // 轻量 20fps 炫光动画心跳（仅在侧边栏可见或 About 页打开时推进相位）
+        // 后台异步探测本机 Gemini.app，不阻塞主线程启动
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            let installed = cx
+                .background_executor()
+                .spawn(async { is_gemini_app_installed() })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                view.gemini_app_installed = installed;
+                cx.notify();
+            });
+        })
+        .detach();
+
+        // 轻量 20fps 流光动画心跳（顶栏流光始终可见，持续推进相位）
         cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| loop {
             cx.background_executor()
                 .timer(Duration::from_millis(50))
                 .await;
             let res = this.update(cx, |view, cx| {
-                if !view.sidebar_collapsed || view.show_about_modal {
-                    view.glare_phase = (view.glare_phase + 0.085) % (std::f32::consts::TAU * 64.0);
-                    cx.notify();
-                }
+                view.glare_phase = (view.glare_phase + 0.085) % (std::f32::consts::TAU * 64.0);
+                cx.notify();
             });
             if res.is_err() {
                 break;
@@ -715,6 +750,7 @@ impl WorkbenchView {
         self.confirm_close_session_id = None;
         self.rename_session_id = None;
         self.show_about_modal = false;
+        self.show_gemini_bridge_modal = false;
         self.agent_picker_project_id = Some(project_id.to_string());
         self.pending_clear_new_session_name = true;
         self.pending_focus_modal = true;
@@ -728,6 +764,7 @@ impl WorkbenchView {
         self.agent_picker_project_id = None;
         self.confirm_close_session_id = None;
         self.show_about_modal = false;
+        self.show_gemini_bridge_modal = false;
         self.rename_session_id = Some(session_id.to_string());
         self.pending_rename_prefill = Some(sess.title.clone());
         cx.notify();
@@ -759,9 +796,142 @@ impl WorkbenchView {
         self.agent_picker_project_id = None;
         self.rename_session_id = None;
         self.confirm_close_session_id = None;
+        self.show_gemini_bridge_modal = false;
         self.show_about_modal = true;
         self.pending_focus_modal = true;
         cx.notify();
+    }
+
+    pub fn toggle_gemini_bridge_modal(&mut self, cx: &mut Context<Self>) {
+        if self.show_gemini_bridge_modal {
+            self.dismiss_modals(cx);
+            return;
+        }
+        self.agent_picker_project_id = None;
+        self.rename_session_id = None;
+        self.confirm_close_session_id = None;
+        self.show_about_modal = false;
+        self.show_gemini_bridge_modal = true;
+        self.pending_focus_modal = true;
+        cx.notify();
+    }
+
+    pub fn toggle_gemini_opt(&mut self, idx: u8, cx: &mut Context<Self>) {
+        match idx {
+            0 => self.gemini_handoff_opts.include_git_summary = !self.gemini_handoff_opts.include_git_summary,
+            1 => self.gemini_handoff_opts.include_diff = !self.gemini_handoff_opts.include_diff,
+            2 => self.gemini_handoff_opts.include_terminal_tail = !self.gemini_handoff_opts.include_terminal_tail,
+            _ => {}
+        }
+        cx.notify();
+    }
+
+    pub fn show_toast(&mut self, message: impl Into<String>, duration_ms: i64, cx: &mut Context<Self>) {
+        self.toast_message = Some(message.into());
+        self.toast_expires_at_ms = Utc::now().timestamp_millis() + duration_ms;
+        cx.notify();
+    }
+
+    fn build_current_handoff(&self, cx: &App) -> Option<(PathBuf, String)> {
+        let proj = self.active_project()?;
+        let sess = self.active_session();
+        let terminal_text = self
+            .active_terminal()
+            .map(|t| t.read(cx).terminal_state().visible_text());
+        let ctx = HandoffContext {
+            project_name: proj.name.clone(),
+            project_path: proj.path.clone(),
+            git_status: self.active_git_status().cloned(),
+            session_title: sess.map(|s| s.title.clone()),
+            agent_name: sess.map(|s| s.agent.display_name().to_string()),
+            worktree_path: sess.and_then(|s| s.worktree_path.clone()),
+            terminal_text,
+        };
+        let md = build_handoff_markdown(&ctx, &self.gemini_handoff_opts);
+        Some((proj.path.clone(), md))
+    }
+
+    pub fn launch_gemini_only(&mut self, cx: &mut Context<Self>) {
+        self.dismiss_modals(cx);
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            let res = cx
+                .background_executor()
+                .spawn(async { launch_or_focus_gemini_app() })
+                .await;
+            let _ = this.update(cx, |view, cx| match res {
+                Ok(()) => view.show_toast("已唤起原生 Gemini App", 2600, cx),
+                Err(e) => view.show_toast(format!("唤起失败：{e}"), 4000, cx),
+            });
+        })
+        .detach();
+    }
+
+    pub fn copy_context_and_open_gemini(&mut self, cx: &mut Context<Self>) {
+        let Some((_, md)) = self.build_current_handoff(cx) else {
+            self.show_toast("请先选择一个本地项目再交接上下文", 3000, cx);
+            return;
+        };
+        cx.write_to_clipboard(ClipboardItem::new_string(md));
+        self.dismiss_modals(cx);
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            let res = cx
+                .background_executor()
+                .spawn(async { launch_or_focus_gemini_app() })
+                .await;
+            let _ = this.update(cx, |view, cx| match res {
+                Ok(()) => view.show_toast("已复制上下文并切至 Gemini App（按 ⌘V 粘贴）", 3600, cx),
+                Err(e) => view.show_toast(format!("已复制上下文，但唤起失败：{e}"), 4500, cx),
+            });
+        })
+        .detach();
+    }
+
+    pub fn write_handoff_and_open_gemini(&mut self, cx: &mut Context<Self>) {
+        let Some((proj_path, md)) = self.build_current_handoff(cx) else {
+            self.show_toast("请先选择一个本地项目", 3000, cx);
+            return;
+        };
+        self.dismiss_modals(cx);
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    let file = write_project_handoff_file(&proj_path, &md)?;
+                    launch_or_focus_gemini_app()?;
+                    anyhow::Ok(file)
+                })
+                .await;
+            let _ = this.update(cx, |view, cx| match res {
+                Ok(path) => view.show_toast(
+                    format!("已写入 {} 并切至 Gemini App", path.file_name().and_then(|n| n.to_str()).unwrap_or("HANDOFF.md")),
+                    3600,
+                    cx,
+                ),
+                Err(e) => view.show_toast(format!("写入 HANDOFF 失败：{e}"), 4500, cx),
+            });
+        })
+        .detach();
+    }
+
+    pub fn snap_gemini_side_by_side(&mut self, cx: &mut Context<Self>) {
+        self.dismiss_modals(cx);
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            let outcome = cx
+                .background_executor()
+                .spawn(async { snap_side_by_side(0.50) })
+                .await;
+            let _ = this.update(cx, |view, cx| match outcome {
+                SnapOutcome::Snapped => view.show_toast("已与 Gemini App 左右对半分屏 (50 / 50)", 3200, cx),
+                SnapOutcome::NeedsAccessibilityPermission => view.show_toast(
+                    "已唤起 Gemini；如需自动分屏请在「系统设置 → 隐私与安全性 → 辅助功能」授权 Agentone",
+                    5500,
+                    cx,
+                ),
+                SnapOutcome::GeminiNotRunning => view.show_toast("已启动 Gemini，窗口就绪后可再次点击分屏", 3500, cx),
+                SnapOutcome::Failed(e) => view.show_toast(format!("分屏失败：{e}"), 4500, cx),
+            });
+        })
+        .detach();
     }
 
     pub fn toggle_new_session_worktree(&mut self, cx: &mut Context<Self>) {
@@ -774,12 +944,14 @@ impl WorkbenchView {
             || self.confirm_close_session_id.is_some()
             || self.rename_session_id.is_some()
             || self.show_about_modal
+            || self.show_gemini_bridge_modal
         {
             self.agent_picker_project_id = None;
             self.confirm_close_session_id = None;
             self.rename_session_id = None;
             self.pending_rename_prefill = None;
             self.show_about_modal = false;
+            self.show_gemini_bridge_modal = false;
             self.pending_focus_modal = false;
             self.pending_focus_terminal = true;
             cx.notify();
@@ -861,6 +1033,7 @@ impl WorkbenchView {
     pub fn request_close_session(&mut self, session_id: &str, cx: &mut Context<Self>) {
         self.agent_picker_project_id = None;
         self.show_about_modal = false;
+        self.show_gemini_bridge_modal = false;
         self.confirm_close_session_id = Some(session_id.to_string());
         self.pending_focus_modal = true;
         cx.notify();

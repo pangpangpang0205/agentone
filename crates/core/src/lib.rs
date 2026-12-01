@@ -1,6 +1,7 @@
 //! 纯 Rust 业务核心（零 UI 依赖）。
 
 pub mod agent;
+pub mod gemini_bridge;
 pub mod git;
 pub mod model;
 pub mod pty;

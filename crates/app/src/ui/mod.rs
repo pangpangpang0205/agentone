@@ -1,6 +1,7 @@
 pub mod about;
 pub mod dashboard;
 pub mod diff_view;
+pub mod gemini_bridge;
 pub mod matrix;
 pub mod provider_icon;
 pub mod sidebar;
