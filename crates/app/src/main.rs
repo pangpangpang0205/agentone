@@ -274,6 +274,8 @@ fn main() {
                 KeyBinding::new("cmd-]", NextSession, None),
                 KeyBinding::new("cmd-c", workbench_terminal::CopySelection, Some("Terminal")),
                 KeyBinding::new("cmd-v", workbench_terminal::PasteClipboard, Some("Terminal")),
+                KeyBinding::new("tab", workbench_terminal::SendTab, Some("Terminal")),
+                KeyBinding::new("shift-tab", workbench_terminal::SendBackTab, Some("Terminal")),
                 KeyBinding::new("escape", DismissModal, Some("Modal")),
                 KeyBinding::new("enter", ConfirmModal, Some("Modal")),
                 KeyBinding::new("tab", ModalNextAction, Some("ModalNav")),

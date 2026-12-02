@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use workbench_core::pty::PtyConfig;
 
-gpui_kit::actions!(terminal, [CopySelection, PasteClipboard]);
+gpui_kit::actions!(terminal, [CopySelection, PasteClipboard, SendTab, SendBackTab]);
 
 /// 快捷键分层与 ANSI 序列无损编码。
 /// 返回 `None` 表示交由上层应用或系统输入法（IME）处理。
@@ -385,6 +385,20 @@ impl Render for TerminalView {
             .on_action(cx.listener(|this, _: &PasteClipboard, _, cx| {
                 this.paste_clipboard(cx);
             }))
+            .on_action(cx.listener(|this, _: &SendTab, _, cx| {
+                if this.marked_text.is_empty() {
+                    this.state.set_selection(None);
+                    this.state.write_bytes(b"\t");
+                    cx.notify();
+                }
+            }))
+            .on_action(cx.listener(|this, _: &SendBackTab, _, cx| {
+                if this.marked_text.is_empty() {
+                    this.state.set_selection(None);
+                    this.state.write_bytes(b"\x1b[Z");
+                    cx.notify();
+                }
+            }))
             .on_key_down(cx.listener(Self::handle_key_down))
             .on_scroll(cx.listener(|this, event: &ScrollEvent, _window, cx| {
                 // 触摸板/滚轮滑动时立即终止任何拖拽状态，彻底避免滚动误触发文字选择
@@ -578,6 +592,12 @@ mod tests {
         let up = Keystroke::parse("up").unwrap();
         assert_eq!(encode_keystroke(&up, false), Some(b"\x1b[A".to_vec()));
         assert_eq!(encode_keystroke(&up, true), Some(b"\x1bOA".to_vec()));
+
+        let tab = Keystroke::parse("tab").unwrap();
+        assert_eq!(encode_keystroke(&tab, false), Some(b"\t".to_vec()));
+
+        let shift_tab = Keystroke::parse("shift-tab").unwrap();
+        assert_eq!(encode_keystroke(&shift_tab, false), Some(b"\x1b[Z".to_vec()));
 
         // 应用级 Cmd 快捷键不透传
         let cmd_o = Keystroke::parse("cmd-o").unwrap();

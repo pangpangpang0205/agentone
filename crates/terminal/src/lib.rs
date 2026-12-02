@@ -5,5 +5,5 @@ pub mod element;
 pub mod input;
 pub mod state;
 
-pub use input::{CopySelection, PasteClipboard, TerminalView};
+pub use input::{CopySelection, PasteClipboard, SendBackTab, SendTab, TerminalView};
 pub use state::TerminalState;
