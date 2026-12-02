@@ -75,6 +75,13 @@ If you run **Antigravity**, **Claude Code**, **Codex**, and **Gemini CLI** acros
 
 ## Installation
 
+### One-Line Install / Upgrade (Recommended)
+
+Automatically detects Apple Silicon (`arm64`) or Intel (`x86_64`), downloads the latest GitHub Release, verifies SHA256, replaces `/Applications/Agentone.app`, and clears macOS Gatekeeper quarantine attributes (no manual `xattr -cr` needed):
+
+```bash
+curl -fsSL [https://raw.githubusercontent.com/pangpangpang0205/agentone/main/scripts/install.sh](https://raw.githubusercontent.com/pangpangpang0205/agentone/main/scripts/install.sh) | bash
+
 ### Requirements
 - **macOS 13+** (Apple Silicon or Intel)
 - **Rust toolchain** (1.85+ / Edition 2024)
