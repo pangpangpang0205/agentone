@@ -28,7 +28,10 @@ gpui_kit::actions!(
         PrevSession,
         NextSession,
         DismissModal,
-        ConfirmModal
+        ConfirmModal,
+        ActivateModalAction,
+        ModalNextAction,
+        ModalPrevAction
     ]
 );
 
@@ -149,11 +152,32 @@ impl Render for WorkbenchView {
             }))
             .on_action(cx.listener(|this, _: &ConfirmModal, _, cx| {
                 if this.confirm_close_session_id.is_some() {
-                    this.confirm_close_session(cx);
+                    this.activate_close_confirm_action(cx);
                 } else if this.show_gemini_bridge_modal {
-                    this.copy_context_and_open_gemini(cx);
+                    this.confirm_gemini_bridge_action(cx);
                 } else if this.show_about_modal {
                     this.dismiss_modals(cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &ActivateModalAction, _, cx| {
+                if this.confirm_close_session_id.is_some() {
+                    this.activate_close_confirm_action(cx);
+                } else if this.show_gemini_bridge_modal {
+                    this.confirm_gemini_bridge_action(cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &ModalNextAction, _, cx| {
+                if this.confirm_close_session_id.is_some() {
+                    this.cycle_close_confirm_action(1, cx);
+                } else if this.show_gemini_bridge_modal {
+                    this.cycle_gemini_bridge_action(1, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &ModalPrevAction, _, cx| {
+                if this.confirm_close_session_id.is_some() {
+                    this.cycle_close_confirm_action(-1, cx);
+                } else if this.show_gemini_bridge_modal {
+                    this.cycle_gemini_bridge_action(-1, cx);
                 }
             }))
             .child(ui::titlebar::render_titlebar(self, cx))
@@ -236,6 +260,9 @@ fn main() {
                 KeyBinding::new("cmd-v", workbench_terminal::PasteClipboard, Some("Terminal")),
                 KeyBinding::new("escape", DismissModal, Some("Modal")),
                 KeyBinding::new("enter", ConfirmModal, Some("Modal")),
+                KeyBinding::new("tab", ModalNextAction, Some("ModalNav")),
+                KeyBinding::new("shift-tab", ModalPrevAction, Some("ModalNav")),
+                KeyBinding::new("space", ActivateModalAction, Some("ModalNav")),
             ]);
 
             let bounds = Bounds::centered(None, size(px(1360.), px(860.)), cx);

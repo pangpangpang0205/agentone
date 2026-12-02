@@ -17,7 +17,7 @@ use workbench_core::agent::status::{
 };
 use workbench_core::gemini_bridge::{
     GEMINI_BUNDLE_ID, HandoffContext, HandoffOptions, build_handoff_markdown,
-    is_gemini_app_installed, launch_or_focus_gemini_app, write_project_handoff_file,
+    is_gemini_app_installed, launch_or_focus_gemini_app,
 };
 use workbench_core::git::GitWatcher;
 use workbench_core::git::worktree::{create_session_worktree, remove_session_worktree};
@@ -86,6 +86,8 @@ pub struct WorkbenchView {
     pub rename_input: Option<Entity<InputState>>,
     pub pending_rename_prefill: Option<String>,
     pub confirm_close_session_id: Option<String>,
+    /// 关闭会话确认弹窗当前选中的按钮索引（0: 取消, 1: 关闭会话）。
+    pub close_confirm_selected_action: usize,
     pub modal_focus_handle: FocusHandle,
     pub pending_focus_modal: bool,
     /// 任务执行完成或需要人工介入且尚未查看的会话 ID 集合（在左侧会话行显示小红点）。
@@ -95,6 +97,8 @@ pub struct WorkbenchView {
     pub show_about_modal: bool,
     /// 是否打开原生 Gemini App 联动协同面板。
     pub show_gemini_bridge_modal: bool,
+    /// Gemini App 联动弹窗当前选中的操作按钮索引（0: 复制并切换, 1: 仅唤起, 2: 左右贴边分屏）。
+    pub gemini_bridge_selected_action: usize,
     /// 本机是否已检测到原生 Gemini.app。
     pub gemini_app_installed: bool,
     /// 交接给 Gemini App 的上下文打包开关。
@@ -397,12 +401,14 @@ impl WorkbenchView {
             rename_input: None,
             pending_rename_prefill: None,
             confirm_close_session_id: None,
+            close_confirm_selected_action: 1,
             modal_focus_handle: cx.focus_handle(),
             pending_focus_modal: false,
             unread_sessions: HashSet::new(),
             session_task_trackers: HashMap::new(),
             show_about_modal: false,
             show_gemini_bridge_modal: false,
+            gemini_bridge_selected_action: 0,
             gemini_app_installed: false,
             gemini_handoff_opts: HandoffOptions::default(),
             toast_message: None,
@@ -872,8 +878,24 @@ impl WorkbenchView {
         self.confirm_close_session_id = None;
         self.show_about_modal = false;
         self.show_gemini_bridge_modal = true;
+        self.gemini_bridge_selected_action = 0;
         self.pending_focus_modal = true;
         cx.notify();
+    }
+
+    pub fn cycle_gemini_bridge_action(&mut self, delta: isize, cx: &mut Context<Self>) {
+        self.gemini_bridge_selected_action =
+            ((self.gemini_bridge_selected_action as isize + delta).rem_euclid(3)) as usize;
+        cx.notify();
+    }
+
+    pub fn confirm_gemini_bridge_action(&mut self, cx: &mut Context<Self>) {
+        match self.gemini_bridge_selected_action {
+            0 => self.copy_context_and_open_gemini(cx),
+            1 => self.launch_gemini_only(cx),
+            2 => self.snap_gemini_side_by_side(cx),
+            _ => self.copy_context_and_open_gemini(cx),
+        }
     }
 
     pub fn toggle_gemini_opt(&mut self, idx: u8, cx: &mut Context<Self>) {
@@ -946,32 +968,6 @@ impl WorkbenchView {
         .detach();
     }
 
-    pub fn write_handoff_and_open_gemini(&mut self, cx: &mut Context<Self>) {
-        let Some((proj_path, md)) = self.build_current_handoff(cx) else {
-            self.show_toast("请先选择一个本地项目", 3000, cx);
-            return;
-        };
-        self.dismiss_modals(cx);
-        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
-            let res = cx
-                .background_executor()
-                .spawn(async move {
-                    let file = write_project_handoff_file(&proj_path, &md)?;
-                    launch_or_focus_gemini_app()?;
-                    anyhow::Ok(file)
-                })
-                .await;
-            let _ = this.update(cx, |view, cx| match res {
-                Ok(path) => view.show_toast(
-                    format!("已写入 {} 并切至 Gemini App", path.file_name().and_then(|n| n.to_str()).unwrap_or("HANDOFF.md")),
-                    3600,
-                    cx,
-                ),
-                Err(e) => view.show_toast(format!("写入 HANDOFF 失败：{e}"), 4500, cx),
-            });
-        })
-        .detach();
-    }
 
     pub fn snap_gemini_side_by_side(&mut self, cx: &mut Context<Self>) {
         self.dismiss_modals(cx);
@@ -1119,8 +1115,22 @@ impl WorkbenchView {
         self.show_about_modal = false;
         self.show_gemini_bridge_modal = false;
         self.confirm_close_session_id = Some(session_id.to_string());
+        self.close_confirm_selected_action = 1;
         self.pending_focus_modal = true;
         cx.notify();
+    }
+
+    pub fn cycle_close_confirm_action(&mut self, delta: isize, cx: &mut Context<Self>) {
+        self.close_confirm_selected_action =
+            ((self.close_confirm_selected_action as isize + delta).rem_euclid(2)) as usize;
+        cx.notify();
+    }
+
+    pub fn activate_close_confirm_action(&mut self, cx: &mut Context<Self>) {
+        match self.close_confirm_selected_action {
+            0 => self.dismiss_modals(cx),
+            _ => self.confirm_close_session(cx),
+        }
     }
 
     pub fn confirm_close_session(&mut self, cx: &mut Context<Self>) {

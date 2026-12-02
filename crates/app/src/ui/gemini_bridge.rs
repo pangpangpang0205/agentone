@@ -21,11 +21,18 @@ pub fn render_gemini_bridge_modal(
     subtle_row_sep.a = 0.06;
 
     let mut gemini_blue_bg: Hsla = rgb(0x4285f4).into();
-    gemini_blue_bg.a = 0.20;
+    gemini_blue_bg.a = 0.22;
     let mut gemini_blue_hover: Hsla = rgb(0x4285f4).into();
-    gemini_blue_hover.a = 0.32;
+    gemini_blue_hover.a = 0.34;
     let mut gemini_blue_border: Hsla = rgb(0x58a6ff).into();
-    gemini_blue_border.a = 0.50;
+    gemini_blue_border.a = 0.65;
+    let selected = view.gemini_bridge_selected_action;
+    let confirm_hint = match selected {
+        0 => "复制并切换",
+        1 => "仅唤起 Gemini",
+        2 => "左右贴边分屏",
+        _ => "执行",
+    };
 
     let proj_name = view
         .active_project()
@@ -53,7 +60,7 @@ pub fn render_gemini_bridge_modal(
         div()
             .id("gemini-bridge-backdrop")
             .track_focus(&view.modal_focus_handle)
-            .key_context("Modal")
+            .key_context("ModalNav")
             .absolute()
             .inset_0()
             .bg(backdrop)
@@ -275,10 +282,24 @@ pub fn render_gemini_bridge_modal(
                                             .px_3()
                                             .cursor_pointer()
                                             .rounded(px(8.))
-                                            .bg(gemini_blue_bg)
+                                            .bg(if selected == 0 {
+                                                gemini_blue_bg
+                                            } else {
+                                                Palette::bg_card()
+                                            })
                                             .border_1()
-                                            .border_color(gemini_blue_border)
-                                            .hover(|s| s.bg(gemini_blue_hover))
+                                            .border_color(if selected == 0 {
+                                                gemini_blue_border
+                                            } else {
+                                                Palette::border_subtle()
+                                            })
+                                            .hover(move |s| {
+                                                s.bg(if selected == 0 {
+                                                    gemini_blue_hover
+                                                } else {
+                                                    Palette::bg_active()
+                                                })
+                                            })
                                             .flex()
                                             .items_center()
                                             .justify_between()
@@ -305,7 +326,11 @@ pub fn render_gemini_bridge_modal(
                                             .child(
                                                 div()
                                                     .text_size(px(10.5))
-                                                    .text_color(Palette::accent_primary())
+                                                    .text_color(if selected == 0 {
+                                                        Palette::accent_primary()
+                                                    } else {
+                                                        Palette::text_muted()
+                                                    })
                                                     .child("⌘⇧G"),
                                             ),
                                     )
@@ -322,15 +347,33 @@ pub fn render_gemini_bridge_modal(
                                                     .h(px(30.))
                                                     .cursor_pointer()
                                                     .rounded(px(7.))
-                                                    .bg(Palette::bg_card())
+                                                    .bg(if selected == 1 {
+                                                        gemini_blue_bg
+                                                    } else {
+                                                        Palette::bg_card()
+                                                    })
                                                     .border_1()
-                                                    .border_color(Palette::border_subtle())
-                                                    .hover(|s| s.bg(Palette::bg_active()))
+                                                    .border_color(if selected == 1 {
+                                                        gemini_blue_border
+                                                    } else {
+                                                        Palette::border_subtle()
+                                                    })
+                                                    .hover(move |s| {
+                                                        s.bg(if selected == 1 {
+                                                            gemini_blue_hover
+                                                        } else {
+                                                            Palette::bg_active()
+                                                        })
+                                                    })
                                                     .flex()
                                                     .items_center()
                                                     .justify_center()
                                                     .text_xs()
-                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .font_weight(if selected == 1 {
+                                                        FontWeight::SEMIBOLD
+                                                    } else {
+                                                        FontWeight::MEDIUM
+                                                    })
                                                     .text_color(Palette::text_primary())
                                                     .on_click(cx.listener(|this, _, _, cx| {
                                                         this.launch_gemini_only(cx);
@@ -344,16 +387,34 @@ pub fn render_gemini_bridge_modal(
                                                     .h(px(30.))
                                                     .cursor_pointer()
                                                     .rounded(px(7.))
-                                                    .bg(Palette::bg_card())
+                                                    .bg(if selected == 2 {
+                                                        gemini_blue_bg
+                                                    } else {
+                                                        Palette::bg_card()
+                                                    })
                                                     .border_1()
-                                                    .border_color(Palette::border_subtle())
-                                                    .hover(|s| s.bg(Palette::bg_active()))
+                                                    .border_color(if selected == 2 {
+                                                        gemini_blue_border
+                                                    } else {
+                                                        Palette::border_subtle()
+                                                    })
+                                                    .hover(move |s| {
+                                                        s.bg(if selected == 2 {
+                                                            gemini_blue_hover
+                                                        } else {
+                                                            Palette::bg_active()
+                                                        })
+                                                    })
                                                     .flex()
                                                     .items_center()
                                                     .justify_center()
                                                     .gap(px(5.))
                                                     .text_xs()
-                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .font_weight(if selected == 2 {
+                                                        FontWeight::SEMIBOLD
+                                                    } else {
+                                                        FontWeight::MEDIUM
+                                                    })
                                                     .text_color(Palette::text_primary())
                                                     .on_click(cx.listener(|this, _, _, cx| {
                                                         this.snap_gemini_side_by_side(cx);
@@ -361,28 +422,6 @@ pub fn render_gemini_bridge_modal(
                                                     .child("◫")
                                                     .child("左右贴边分屏"),
                                             ),
-                                    )
-                                    // 3. 显式写入 .ai/HANDOFF.md 并切换
-                                    .child(
-                                        div()
-                                            .id("gemini-action-write-handoff")
-                                            .w_full()
-                                            .h(px(28.))
-                                            .cursor_pointer()
-                                            .rounded(px(7.))
-                                            .bg(gpui_kit::transparent_black())
-                                            .border_1()
-                                            .border_color(Palette::border_subtle())
-                                            .hover(|s| s.bg(Palette::bg_card()))
-                                            .flex()
-                                            .items_center()
-                                            .justify_center()
-                                            .text_xs()
-                                            .text_color(Palette::text_muted())
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.write_handoff_and_open_gemini(cx);
-                                            }))
-                                            .child("写入 .ai/HANDOFF.md 并切换 Gemini"),
                                     ),
                             ),
                     )
@@ -399,7 +438,7 @@ pub fn render_gemini_bridge_modal(
                             .justify_between()
                             .text_size(px(11.))
                             .text_color(Palette::text_muted())
-                            .child("Esc 取消 · ↵ 复制并切换")
+                            .child(format!("Tab 切换 · Space/↵ {confirm_hint}"))
                             .child("原生官方 App · 零风控"),
                     ),
             )

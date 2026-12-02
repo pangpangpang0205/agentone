@@ -1443,12 +1443,26 @@ pub fn render_modals(view: &WorkbenchView, cx: &mut Context<WorkbenchView>) -> O
         danger_hover.a = 0.28;
         let mut danger_border: Hsla = rgb(0xf85149).into();
         danger_border.a = 0.45;
+        let mut danger_focus_border: Hsla = rgb(0xff7b72).into();
+        danger_focus_border.a = 0.92;
+        let mut cancel_focus_bg: Hsla = rgb(0x4285f4).into();
+        cancel_focus_bg.a = 0.22;
+        let mut cancel_focus_hover: Hsla = rgb(0x4285f4).into();
+        cancel_focus_hover.a = 0.34;
+        let mut cancel_focus_border: Hsla = rgb(0x58a6ff).into();
+        cancel_focus_border.a = 0.75;
+        let selected = view.close_confirm_selected_action;
+        let footer_hint = if selected == 0 {
+            "Tab 切换 · Space/↵ 取消"
+        } else {
+            "Tab 切换 · Space/↵ 确认"
+        };
 
         return Some(
             div()
                 .id("close-confirm-backdrop")
                 .track_focus(&view.modal_focus_handle)
-                .key_context("Modal")
+                .key_context("ModalNav")
                 .absolute()
                 .inset_0()
                 .bg(backdrop)
@@ -1566,7 +1580,7 @@ pub fn render_modals(view: &WorkbenchView, cx: &mut Context<WorkbenchView>) -> O
                                     div()
                                         .text_size(px(11.))
                                         .text_color(Palette::text_muted())
-                                        .child("Esc 取消 · ↵ 确认"),
+                                        .child(footer_hint),
                                 )
                                 .child(
                                     div()
@@ -1580,15 +1594,33 @@ pub fn render_modals(view: &WorkbenchView, cx: &mut Context<WorkbenchView>) -> O
                                                 .px_3()
                                                 .cursor_pointer()
                                                 .rounded(px(7.))
-                                                .bg(Palette::bg_card())
+                                                .bg(if selected == 0 {
+                                                    cancel_focus_bg
+                                                } else {
+                                                    Palette::bg_card()
+                                                })
                                                 .border_1()
-                                                .border_color(Palette::border_subtle())
-                                                .hover(|s| s.bg(Palette::bg_active()))
+                                                .border_color(if selected == 0 {
+                                                    cancel_focus_border
+                                                } else {
+                                                    Palette::border_subtle()
+                                                })
+                                                .hover(move |s| {
+                                                    s.bg(if selected == 0 {
+                                                        cancel_focus_hover
+                                                    } else {
+                                                        Palette::bg_active()
+                                                    })
+                                                })
                                                 .flex()
                                                 .items_center()
                                                 .justify_center()
                                                 .text_xs()
-                                                .font_weight(FontWeight::MEDIUM)
+                                                .font_weight(if selected == 0 {
+                                                    FontWeight::SEMIBOLD
+                                                } else {
+                                                    FontWeight::MEDIUM
+                                                })
                                                 .text_color(Palette::text_primary())
                                                 .on_click(cx.listener(|this, _, _, cx| {
                                                     this.dismiss_modals(cx);
@@ -1602,10 +1634,18 @@ pub fn render_modals(view: &WorkbenchView, cx: &mut Context<WorkbenchView>) -> O
                                                 .px_3()
                                                 .cursor_pointer()
                                                 .rounded(px(7.))
-                                                .bg(danger_bg)
+                                                .bg(if selected == 1 {
+                                                    danger_hover
+                                                } else {
+                                                    danger_bg
+                                                })
                                                 .border_1()
-                                                .border_color(danger_border)
-                                                .hover(|s| s.bg(danger_hover))
+                                                .border_color(if selected == 1 {
+                                                    danger_focus_border
+                                                } else {
+                                                    danger_border
+                                                })
+                                                .hover(move |s| s.bg(danger_hover))
                                                 .flex()
                                                 .items_center()
                                                 .justify_center()
