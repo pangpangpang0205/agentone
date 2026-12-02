@@ -272,6 +272,8 @@ impl WorkbenchStore {
                 pinned: row.get::<_, i64>(5)? != 0,
                 sort_order: row.get(6)?,
                 worktree_path: wt.map(PathBuf::from),
+                ephemeral: false,
+                scratch_dir: None,
                 created_at,
                 updated_at,
             })
@@ -284,6 +286,9 @@ impl WorkbenchStore {
     }
 
     pub fn upsert_session(&self, session: &Session) -> Result<()> {
+        if session.ephemeral {
+            return Ok(());
+        }
         let wt = session
             .worktree_path
             .as_ref()
@@ -324,7 +329,7 @@ impl WorkbenchStore {
 
     /// 批量保存会话的置顶状态与拖拽排序顺序。
     pub fn save_session_order(&self, sessions: &[Session]) -> Result<()> {
-        for (idx, s) in sessions.iter().enumerate() {
+        for (idx, s) in sessions.iter().filter(|s| !s.ephemeral).enumerate() {
             self.conn.execute(
                 "UPDATE sessions SET pinned = ?1, sort_order = ?2 WHERE id = ?3",
                 params![i64::from(s.pinned), idx as i64, s.id],
@@ -420,6 +425,8 @@ mod tests {
             pinned: false,
             sort_order: 0,
             worktree_path: None,
+            ephemeral: false,
+            scratch_dir: None,
             created_at: Utc::now(),
             updated_at: Utc::now(),
         };
@@ -428,5 +435,28 @@ mod tests {
 
         store.remove_project(&p.id).unwrap();
         assert_eq!(store.list_sessions().unwrap().len(), 0);
+    }
+
+    #[test]
+    fn ephemeral_session_is_never_persisted() {
+        let store = WorkbenchStore::open_in_memory().unwrap();
+        let s = Session {
+            id: Uuid::new_v4().to_string(),
+            project_id: String::new(),
+            agent: AgentKind::ClaudeCode,
+            title: "临时会话".to_string(),
+            model: None,
+            status: SessionStatus::Running,
+            pinned: false,
+            sort_order: 0,
+            worktree_path: None,
+            ephemeral: true,
+            scratch_dir: Some(PathBuf::from("/tmp/agentone-scratch/test")),
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+        };
+        store.upsert_session(&s).unwrap();
+        store.save_session_order(&[s]).unwrap();
+        assert!(store.list_sessions().unwrap().is_empty());
     }
 }

@@ -24,6 +24,7 @@ gpui_kit::actions!(
         ToggleMatrix,
         ToggleDashboard,
         NewSession,
+        NewEphemeralSession,
         CloseSession,
         PrevSession,
         NextSession,
@@ -68,7 +69,8 @@ impl Render for WorkbenchView {
             window.focus(&fh, cx);
         }
 
-        let modal_open = self.agent_picker_project_id.is_some()
+        let modal_open = self.agent_picker_target.is_some()
+            || self.promote_session_id.is_some()
             || self.confirm_close_session_id.is_some()
             || self.rename_session_id.is_some()
             || self.show_about_modal
@@ -96,7 +98,8 @@ impl Render for WorkbenchView {
             .flex_col()
             .when(modal_open, |el| el.key_context("Modal"))
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
-                let any_modal = this.agent_picker_project_id.is_some()
+                let any_modal = this.agent_picker_target.is_some()
+                    || this.promote_session_id.is_some()
                     || this.confirm_close_session_id.is_some()
                     || this.rename_session_id.is_some()
                     || this.show_about_modal
@@ -132,9 +135,18 @@ impl Render for WorkbenchView {
                 this.toggle_mode(ViewportMode::Dashboard, cx);
             }))
             .on_action(cx.listener(|this, _: &NewSession, _, cx| {
-                if let Some(pid) = this.active_project_id.clone() {
+                if let Some(pid) = this
+                    .active_project_id
+                    .clone()
+                    .or_else(|| this.projects.first().map(|p| p.id.clone()))
+                {
                     this.open_agent_picker(&pid, cx);
+                } else {
+                    this.open_ephemeral_agent_picker(cx);
                 }
+            }))
+            .on_action(cx.listener(|this, _: &NewEphemeralSession, _, cx| {
+                this.open_ephemeral_agent_picker(cx);
             }))
             .on_action(cx.listener(|this, _: &CloseSession, _, cx| {
                 if let Some(sid) = this.active_session_id.clone() {
@@ -230,6 +242,8 @@ fn main() {
                     MenuItem::action("Gemini App 联动", OpenGeminiBridge),
                     MenuItem::action("复制上下文并切换 Gemini App", SendToGeminiApp),
                     MenuItem::separator(),
+                    MenuItem::action("新建临时会话", NewEphemeralSession),
+                    MenuItem::separator(),
                     MenuItem::action("Quit Agentone", Quit),
                 ]),
                 Menu::new("Edit").items([
@@ -251,6 +265,7 @@ fn main() {
                 KeyBinding::new("cmd-m", ToggleMatrix, None),
                 KeyBinding::new("cmd-d", ToggleDashboard, None),
                 KeyBinding::new("cmd-n", NewSession, None),
+                KeyBinding::new("cmd-shift-n", NewEphemeralSession, None),
                 KeyBinding::new("cmd-w", CloseSession, None),
                 KeyBinding::new("cmd-up", PrevSession, None),
                 KeyBinding::new("cmd-[", PrevSession, None),

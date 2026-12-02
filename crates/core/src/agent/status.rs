@@ -174,13 +174,28 @@ pub fn default_session_title(
     }
 }
 
+/// 生成临时会话默认名称（首条提问发出后同样支持自动提炼语义标题）。
+pub fn default_ephemeral_session_title(agent: crate::model::AgentKind) -> String {
+    if agent == crate::model::AgentKind::Terminal {
+        "临时终端".to_string()
+    } else {
+        "临时会话".to_string()
+    }
+}
+
 /// 判断当前会话标题是否仍为默认占位名（若是，则在检测到首条用户提问时自动提炼命名；
 /// 一旦用户手动重命名，将不再被自动覆盖）。
 pub fn is_auto_replaceable_title(title: &str) -> bool {
     let t = title.trim();
     if matches!(
         t,
-        "" | "新会话" | "独立分支会话" | "独立工作树终端" | "交互终端" | "zsh 主终端"
+        "" | "新会话"
+            | "独立分支会话"
+            | "独立工作树终端"
+            | "交互终端"
+            | "zsh 主终端"
+            | "临时会话"
+            | "临时终端"
     ) {
         return true;
     }
@@ -388,5 +403,16 @@ Antigravity CLI 1.5.21
             infer_session_title_from_terminal(sample).as_deref(),
             Some("这里的上下键不能换个箭头")
         );
+
+        assert_eq!(
+            default_ephemeral_session_title(crate::model::AgentKind::ClaudeCode),
+            "临时会话"
+        );
+        assert_eq!(
+            default_ephemeral_session_title(crate::model::AgentKind::Terminal),
+            "临时终端"
+        );
+        assert!(is_auto_replaceable_title("临时会话"));
+        assert!(is_auto_replaceable_title("临时终端"));
     }
 }

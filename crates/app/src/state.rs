@@ -11,9 +11,9 @@ use workbench_core::agent::AgentRegistry;
 use workbench_core::agent::status::{
     MIN_TASK_RUN_DURATION_MS, NOTIFICATION_COOLDOWN_MS, NotificationReason,
     SESSION_STARTUP_GRACE_MS, SessionActivityProbe, collect_parents_with_children,
-    default_session_title, detect_needs_attention, evaluate_session_status,
-    infer_session_title_from_terminal, is_auto_replaceable_title, new_process_scanner,
-    play_soft_notification_sound,
+    default_ephemeral_session_title, default_session_title, detect_needs_attention,
+    evaluate_session_status, infer_session_title_from_terminal, is_auto_replaceable_title,
+    new_process_scanner, play_soft_notification_sound,
 };
 use workbench_core::gemini_bridge::{
     GEMINI_BUNDLE_ID, HandoffContext, HandoffOptions, build_handoff_markdown,
@@ -24,6 +24,10 @@ use workbench_core::git::worktree::{create_session_worktree, remove_session_work
 use workbench_core::model::{
     AgentKind, GitRepoStatus, Project, Session, SessionStatus, SystemTelemetrySample,
     TelemetryRingBuffer,
+};
+use workbench_core::scratch::{
+    cleanup_stale_scratch_dirs, create_scratch_dir, remove_scratch_dir,
+    remove_scratch_dir_if_empty,
 };
 use workbench_core::storage::WorkbenchStore;
 use workbench_core::telemetry::SystemMonitor;
@@ -46,6 +50,13 @@ pub enum ViewportMode {
 pub enum DiffDisplayMode {
     Unified,
     Split,
+}
+
+/// 新建会话选择器目标（归属指定项目，或独立沙盒临时会话）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AgentPickerTarget {
+    Project(String),
+    Ephemeral,
 }
 
 /// 记录单个会话的任务连续运行与通知冷却状态，过滤普通 Ready/Running 抖动。
@@ -78,7 +89,9 @@ pub struct WorkbenchView {
     pub sidebar_width: f32,
     pub selected_diff_file_idx: usize,
     pub pending_focus_terminal: bool,
-    pub agent_picker_project_id: Option<String>,
+    pub agent_picker_target: Option<AgentPickerTarget>,
+    pub ephemeral_collapsed: bool,
+    pub promote_session_id: Option<String>,
     pub new_session_use_worktree: bool,
     pub new_session_name_input: Option<Entity<InputState>>,
     pub pending_clear_new_session_name: bool,
@@ -147,6 +160,8 @@ impl WorkbenchView {
                 pinned: false,
                 sort_order: 0,
                 worktree_path: None,
+                ephemeral: false,
+                scratch_dir: None,
                 created_at: now,
                 updated_at: now,
             };
@@ -232,11 +247,16 @@ impl WorkbenchView {
                     let target = this
                         .read_with(cx, |view, _| {
                             let sess = view.active_session()?;
-                            let proj = view
-                                .projects
-                                .iter()
-                                .find(|p| p.id == sess.project_id)?;
-                            Some((sess.agent, proj.path.clone()))
+                            let path = if sess.ephemeral {
+                                sess.scratch_dir.clone()?
+                            } else {
+                                view.projects
+                                    .iter()
+                                    .find(|p| p.id == sess.project_id)?
+                                    .path
+                                    .clone()
+                            };
+                            Some((sess.agent, path))
                         })
                         .ok()
                         .flatten();
@@ -345,7 +365,9 @@ impl WorkbenchView {
                                 {
                                     sess.title = inferred;
                                     sess.updated_at = Utc::now();
-                                    let _ = view.store.upsert_session(sess);
+                                    if !sess.ephemeral {
+                                        let _ = view.store.upsert_session(sess);
+                                    }
                                     changed = true;
                                 }
                             }
@@ -393,7 +415,9 @@ impl WorkbenchView {
             sidebar_width,
             selected_diff_file_idx: 0,
             pending_focus_terminal: true,
-            agent_picker_project_id: None,
+            agent_picker_target: None,
+            ephemeral_collapsed: false,
+            promote_session_id: None,
             new_session_use_worktree: false,
             new_session_name_input: None,
             pending_clear_new_session_name: false,
@@ -419,6 +443,9 @@ impl WorkbenchView {
             last_parsed_terminal_gen: None,
             last_attention_gen: HashMap::new(),
         };
+
+        // 启动时在后台清理上次异常退出遗留的旧临时沙盒目录
+        std::thread::spawn(cleanup_stale_scratch_dirs);
 
         // 后台异步探测本机 Gemini.app，不阻塞主线程启动
         cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
@@ -466,11 +493,12 @@ impl WorkbenchView {
     fn refresh_session_statuses(
         &mut self,
         active_parents: &HashSet<u32>,
-        cx: &App,
+        cx: &mut Context<Self>,
     ) -> bool {
         let now_ms = Utc::now().timestamp_millis();
         let active_sid = self.active_session_id.as_deref();
         let mut any_changed = false;
+        let mut exited_ephemeral_ids = Vec::new();
 
         for session in &mut self.sessions {
             let Some(term_entity) = self.terminals.get(&session.id) else {
@@ -527,6 +555,11 @@ impl WorkbenchView {
                 session.updated_at = Utc::now();
                 any_changed = true;
 
+                if session.ephemeral && next_status == SessionStatus::Exited {
+                    exited_ephemeral_ids.push(session.id.clone());
+                    continue;
+                }
+
                 let is_focused_session =
                     self.mode == ViewportMode::Terminal && active_sid == Some(session.id.as_str());
                 let past_startup_grace =
@@ -561,6 +594,13 @@ impl WorkbenchView {
                 }
             }
         }
+        if !exited_ephemeral_ids.is_empty() {
+            for sid in exited_ephemeral_ids {
+                self.destroy_session_immediately(&sid, cx);
+            }
+            self.show_toast("临时会话已退出并清理沙盒目录", 2800, cx);
+            any_changed = true;
+        }
         any_changed
     }
 
@@ -593,6 +633,7 @@ impl WorkbenchView {
         let cwd = session
             .worktree_path
             .clone()
+            .or_else(|| session.scratch_dir.clone())
             .or_else(|| {
                 self.projects
                     .iter()
@@ -638,6 +679,13 @@ impl WorkbenchView {
     pub fn shutdown_all_terminals(&self, cx: &App) {
         for term in self.terminals.values() {
             term.read(cx).shutdown();
+        }
+        for s in &self.sessions {
+            if s.ephemeral
+                && let Some(ref dir) = s.scratch_dir
+            {
+                let _ = remove_scratch_dir(dir);
+            }
         }
     }
 
@@ -708,8 +756,18 @@ impl WorkbenchView {
         }
         let _ = self.store.remove_project(project_id);
         self.git_statuses.remove(project_id);
+        let ephemeral_sessions: Vec<Session> = self
+            .sessions
+            .iter()
+            .filter(|s| s.ephemeral)
+            .cloned()
+            .collect();
         self.projects = self.store.list_projects().unwrap_or_default();
-        self.sessions = self.store.list_sessions().unwrap_or_default();
+        let mut sessions = self.store.list_sessions().unwrap_or_default();
+        for s in ephemeral_sessions.into_iter().rev() {
+            sessions.insert(0, s);
+        }
+        self.sessions = sessions;
         if self.active_project_id.as_deref() == Some(project_id) {
             self.active_project_id = self.projects.first().map(|p| p.id.clone());
             self.active_session_id = self.sessions.first().map(|s| s.id.clone());
@@ -785,7 +843,10 @@ impl WorkbenchView {
         let Some(to_idx) = self.sessions.iter().position(|s| s.id == to_id) else {
             return;
         };
-        if self.sessions[from_idx].project_id != self.sessions[to_idx].project_id {
+        let same_group = self.sessions[from_idx].ephemeral == self.sessions[to_idx].ephemeral
+            && (self.sessions[from_idx].ephemeral
+                || self.sessions[from_idx].project_id == self.sessions[to_idx].project_id);
+        if !same_group {
             return;
         }
         let target_pinned = self.sessions[to_idx].pinned;
@@ -812,12 +873,30 @@ impl WorkbenchView {
         }
     }
 
+    pub fn toggle_collapse_ephemeral(&mut self, cx: &mut Context<Self>) {
+        self.ephemeral_collapsed = !self.ephemeral_collapsed;
+        cx.notify();
+    }
+
     pub fn open_agent_picker(&mut self, project_id: &str, cx: &mut Context<Self>) {
         self.confirm_close_session_id = None;
         self.rename_session_id = None;
+        self.promote_session_id = None;
         self.show_about_modal = false;
         self.show_gemini_bridge_modal = false;
-        self.agent_picker_project_id = Some(project_id.to_string());
+        self.agent_picker_target = Some(AgentPickerTarget::Project(project_id.to_string()));
+        self.pending_clear_new_session_name = true;
+        self.pending_focus_modal = true;
+        cx.notify();
+    }
+
+    pub fn open_ephemeral_agent_picker(&mut self, cx: &mut Context<Self>) {
+        self.confirm_close_session_id = None;
+        self.rename_session_id = None;
+        self.promote_session_id = None;
+        self.show_about_modal = false;
+        self.show_gemini_bridge_modal = false;
+        self.agent_picker_target = Some(AgentPickerTarget::Ephemeral);
         self.pending_clear_new_session_name = true;
         self.pending_focus_modal = true;
         cx.notify();
@@ -827,7 +906,8 @@ impl WorkbenchView {
         let Some(sess) = self.sessions.iter().find(|s| s.id == session_id) else {
             return;
         };
-        self.agent_picker_project_id = None;
+        self.agent_picker_target = None;
+        self.promote_session_id = None;
         self.confirm_close_session_id = None;
         self.show_about_modal = false;
         self.show_gemini_bridge_modal = false;
@@ -859,7 +939,8 @@ impl WorkbenchView {
     }
 
     pub fn open_about_modal(&mut self, cx: &mut Context<Self>) {
-        self.agent_picker_project_id = None;
+        self.agent_picker_target = None;
+        self.promote_session_id = None;
         self.rename_session_id = None;
         self.confirm_close_session_id = None;
         self.show_gemini_bridge_modal = false;
@@ -873,7 +954,8 @@ impl WorkbenchView {
             self.dismiss_modals(cx);
             return;
         }
-        self.agent_picker_project_id = None;
+        self.agent_picker_target = None;
+        self.promote_session_id = None;
         self.rename_session_id = None;
         self.confirm_close_session_id = None;
         self.show_about_modal = false;
@@ -915,14 +997,23 @@ impl WorkbenchView {
     }
 
     fn build_current_handoff(&self, cx: &App) -> Option<(PathBuf, String)> {
-        let proj = self.active_project()?;
         let sess = self.active_session();
+        let (project_name, project_path) = if let Some(proj) = self.active_project() {
+            (proj.name.clone(), proj.path.clone())
+        } else if let Some(s) = sess
+            && s.ephemeral
+            && let Some(ref dir) = s.scratch_dir
+        {
+            ("临时沙盒".to_string(), dir.clone())
+        } else {
+            return None;
+        };
         let terminal_text = self
             .active_terminal()
             .map(|t| t.read(cx).terminal_state().visible_text());
         let ctx = HandoffContext {
-            project_name: proj.name.clone(),
-            project_path: proj.path.clone(),
+            project_name,
+            project_path: project_path.clone(),
             git_status: self.active_git_status().cloned(),
             session_title: sess.map(|s| s.title.clone()),
             agent_name: sess.map(|s| s.agent.display_name().to_string()),
@@ -930,7 +1021,7 @@ impl WorkbenchView {
             terminal_text,
         };
         let md = build_handoff_markdown(&ctx, &self.gemini_handoff_opts);
-        Some((proj.path.clone(), md))
+        Some((project_path, md))
     }
 
     pub fn launch_gemini_only(&mut self, cx: &mut Context<Self>) {
@@ -1020,13 +1111,15 @@ impl WorkbenchView {
     }
 
     pub fn dismiss_modals(&mut self, cx: &mut Context<Self>) {
-        if self.agent_picker_project_id.is_some()
+        if self.agent_picker_target.is_some()
+            || self.promote_session_id.is_some()
             || self.confirm_close_session_id.is_some()
             || self.rename_session_id.is_some()
             || self.show_about_modal
             || self.show_gemini_bridge_modal
         {
-            self.agent_picker_project_id = None;
+            self.agent_picker_target = None;
+            self.promote_session_id = None;
             self.confirm_close_session_id = None;
             self.rename_session_id = None;
             self.pending_rename_prefill = None;
@@ -1084,11 +1177,13 @@ impl WorkbenchView {
             pinned: false,
             sort_order: 0,
             worktree_path,
+            ephemeral: false,
+            scratch_dir: None,
             created_at: now,
             updated_at: now,
         };
         let _ = self.store.upsert_session(&session);
-        self.agent_picker_project_id = None;
+        self.agent_picker_target = None;
         self.pending_focus_modal = false;
         self.active_project_id = Some(project_id.to_string());
         self.active_session_id = Some(full_id.clone());
@@ -1110,8 +1205,62 @@ impl WorkbenchView {
         cx.notify();
     }
 
+    pub fn create_ephemeral_session(&mut self, agent: AgentKind, cx: &mut Context<Self>) {
+        let adapter = self.agents.get(agent);
+        let now = Utc::now();
+        let full_id = uuid::Uuid::new_v4().to_string();
+        let short_id: String = full_id.chars().take(8).collect();
+
+        let scratch_dir = match create_scratch_dir(&short_id) {
+            Ok(dir) => dir,
+            Err(e) => {
+                self.agent_picker_target = None;
+                self.pending_focus_modal = false;
+                self.show_toast(format!("创建临时沙盒目录失败：{e}"), 3500, cx);
+                return;
+            }
+        };
+
+        let custom_title = self
+            .new_session_name_input
+            .as_ref()
+            .map(|inp| inp.read(cx).value().trim().to_string())
+            .filter(|s| !s.is_empty());
+        let title = custom_title.unwrap_or_else(|| default_ephemeral_session_title(agent));
+
+        let session = Session {
+            id: full_id.clone(),
+            project_id: String::new(),
+            agent,
+            title,
+            model: adapter.default_model().map(ToString::to_string),
+            status: SessionStatus::Running,
+            pinned: false,
+            sort_order: 0,
+            worktree_path: None,
+            ephemeral: true,
+            scratch_dir: Some(scratch_dir),
+            created_at: now,
+            updated_at: now,
+        };
+
+        self.agent_picker_target = None;
+        self.ephemeral_collapsed = false;
+        self.pending_focus_modal = false;
+        self.active_project_id = None;
+        self.active_session_id = Some(full_id.clone());
+        self.active_usage = UsageTelemetrySnapshot::default();
+        self.mode = ViewportMode::Terminal;
+        self.sessions.insert(0, session);
+        self.ensure_terminal_for_session(&full_id, None, cx);
+        self.apply_matrix_throttling(cx);
+        self.pending_focus_terminal = true;
+        cx.notify();
+    }
+
     pub fn request_close_session(&mut self, session_id: &str, cx: &mut Context<Self>) {
-        self.agent_picker_project_id = None;
+        self.agent_picker_target = None;
+        self.promote_session_id = None;
         self.show_about_modal = false;
         self.show_gemini_bridge_modal = false;
         self.confirm_close_session_id = Some(session_id.to_string());
@@ -1133,40 +1282,158 @@ impl WorkbenchView {
         }
     }
 
+    pub fn destroy_session_immediately(&mut self, sid: &str, cx: &mut Context<Self>) {
+        if let Some(term) = self.terminals.remove(sid) {
+            term.read(cx).shutdown();
+        }
+
+        if let Some(sess) = self.sessions.iter().find(|s| s.id == sid) {
+            // 若该会话启用了独立 Git Worktree，在后台线程安全清理
+            if let Some(wt_path) = sess.worktree_path.clone()
+                && let Some(repo_path) = self
+                    .projects
+                    .iter()
+                    .find(|p| p.id == sess.project_id)
+                    .map(|p| p.path.clone())
+            {
+                std::thread::spawn(move || {
+                    let _ = remove_session_worktree(&repo_path, &wt_path);
+                });
+            }
+            // 若该会话拥有临时沙盒目录，在后台线程安全清理
+            if let Some(scratch) = sess.scratch_dir.clone() {
+                std::thread::spawn(move || {
+                    let _ = remove_scratch_dir(&scratch);
+                });
+            }
+            if !sess.ephemeral {
+                let _ = self.store.delete_session(sid);
+            }
+        }
+
+        self.unread_sessions.remove(sid);
+        self.session_task_trackers.remove(sid);
+        self.last_attention_gen.remove(sid);
+        self.sessions.retain(|s| s.id != sid);
+        if self.confirm_close_session_id.as_deref() == Some(sid) {
+            self.confirm_close_session_id = None;
+        }
+        if self.rename_session_id.as_deref() == Some(sid) {
+            self.rename_session_id = None;
+        }
+        if self.promote_session_id.as_deref() == Some(sid) {
+            self.promote_session_id = None;
+        }
+        if self.active_session_id.as_deref() == Some(sid) {
+            if let Some(next_sess) = self.sessions.first().cloned() {
+                self.active_session_id = Some(next_sess.id.clone());
+                self.active_project_id = if next_sess.ephemeral {
+                    None
+                } else {
+                    Some(next_sess.project_id)
+                };
+                self.ensure_terminal_for_session(&next_sess.id, None, cx);
+            } else {
+                self.active_session_id = None;
+            }
+        }
+    }
+
     pub fn confirm_close_session(&mut self, cx: &mut Context<Self>) {
         let Some(sid) = self.confirm_close_session_id.take() else {
             return;
         };
-        if let Some(term) = self.terminals.remove(&sid) {
-            term.read(cx).shutdown();
+        self.destroy_session_immediately(&sid, cx);
+        self.pending_focus_terminal = true;
+        cx.notify();
+    }
+
+    pub fn open_promote_session(&mut self, session_id: &str, cx: &mut Context<Self>) {
+        if self.projects.is_empty() {
+            self.promote_session_to_new_folder(session_id, cx);
+            return;
+        }
+        self.agent_picker_target = None;
+        self.confirm_close_session_id = None;
+        self.rename_session_id = None;
+        self.show_about_modal = false;
+        self.show_gemini_bridge_modal = false;
+        self.promote_session_id = Some(session_id.to_string());
+        self.pending_focus_modal = true;
+        cx.notify();
+    }
+
+    pub fn promote_session_to_project(
+        &mut self,
+        session_id: &str,
+        project_id: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(proj_name) = self
+            .projects
+            .iter()
+            .find(|p| p.id == project_id)
+            .map(|p| p.name.clone())
+        else {
+            return;
+        };
+        let Some(sess) = self.sessions.iter_mut().find(|s| s.id == session_id) else {
+            self.dismiss_modals(cx);
+            return;
+        };
+        if !sess.ephemeral {
+            self.dismiss_modals(cx);
+            return;
         }
 
-        // 若该会话启用了独立 Git Worktree，在后台线程安全清理
-        if let Some(sess) = self.sessions.iter().find(|s| s.id == sid)
-            && let Some(wt_path) = sess.worktree_path.clone()
-            && let Some(repo_path) = self
-                .projects
-                .iter()
-                .find(|p| p.id == sess.project_id)
-                .map(|p| p.path.clone())
-        {
+        let old_scratch = sess.scratch_dir.take();
+        sess.ephemeral = false;
+        sess.project_id = project_id.to_string();
+        sess.updated_at = Utc::now();
+        if matches!(sess.title.as_str(), "临时会话" | "临时终端") {
+            sess.title = default_session_title(sess.agent, &proj_name, false);
+        }
+        let _ = self.store.upsert_session(sess);
+        let _ = self.store.save_session_order(&self.sessions);
+
+        if let Some(dir) = old_scratch {
             std::thread::spawn(move || {
-                let _ = remove_session_worktree(&repo_path, &wt_path);
+                remove_scratch_dir_if_empty(&dir);
             });
         }
 
-        let _ = self.store.delete_session(&sid);
-        self.unread_sessions.remove(&sid);
-        self.session_task_trackers.remove(&sid);
-        self.sessions.retain(|s| s.id != sid);
-        if self.active_session_id.as_deref() == Some(sid.as_str()) {
-            self.active_session_id = self.sessions.first().map(|s| s.id.clone());
-            if let Some(next_id) = self.active_session_id.clone() {
-                self.ensure_terminal_for_session(&next_id, None, cx);
-            }
-        }
+        self.promote_session_id = None;
+        self.active_project_id = Some(project_id.to_string());
+        self.pending_focus_modal = false;
         self.pending_focus_terminal = true;
-        cx.notify();
+        self.show_toast(format!("已保留为持久会话 · 归入 {proj_name}"), 3200, cx);
+    }
+
+    pub fn promote_session_to_new_folder(&mut self, session_id: &str, cx: &mut Context<Self>) {
+        let sid = session_id.to_string();
+        self.dismiss_modals(cx);
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some("选择要归入的本地项目目录".into()),
+        });
+
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            if let Ok(Ok(Some(paths))) = rx.await
+                && let Some(path) = paths.into_iter().next()
+            {
+                let _ = this.update(cx, |view, cx| {
+                    if let Ok(proj) = view.store.add_project(&path) {
+                        view.git_watcher
+                            .watch_project(proj.id.clone(), proj.path.clone());
+                        view.projects = view.store.list_projects().unwrap_or_default();
+                        view.promote_session_to_project(&sid, &proj.id, cx);
+                    }
+                });
+            }
+        })
+        .detach();
     }
 
     pub fn resume_session(&mut self, session_id: &str, cx: &mut Context<Self>) {
@@ -1175,7 +1442,11 @@ impl WorkbenchView {
         if let Some(s) = self.sessions.iter_mut().find(|s| s.id == session_id) {
             s.status = SessionStatus::Running;
             s.updated_at = Utc::now();
-            self.active_project_id = Some(s.project_id.clone());
+            self.active_project_id = if s.ephemeral {
+                None
+            } else {
+                Some(s.project_id.clone())
+            };
             self.active_session_id = Some(s.id.clone());
         }
         self.mode = ViewportMode::Terminal;
@@ -1187,7 +1458,11 @@ impl WorkbenchView {
     pub fn select_session(&mut self, session_id: &str, cx: &mut Context<Self>) {
         if let Some(s) = self.sessions.iter().find(|s| s.id == session_id) {
             self.unread_sessions.remove(session_id);
-            self.active_project_id = Some(s.project_id.clone());
+            self.active_project_id = if s.ephemeral {
+                None
+            } else {
+                Some(s.project_id.clone())
+            };
             self.active_session_id = Some(s.id.clone());
             self.active_usage = UsageTelemetrySnapshot::default();
             self.mode = ViewportMode::Terminal;
@@ -1201,7 +1476,11 @@ impl WorkbenchView {
     pub fn focus_matrix_session(&mut self, session_id: &str, cx: &mut Context<Self>) {
         if let Some(s) = self.sessions.iter().find(|s| s.id == session_id) {
             self.unread_sessions.remove(session_id);
-            self.active_project_id = Some(s.project_id.clone());
+            self.active_project_id = if s.ephemeral {
+                None
+            } else {
+                Some(s.project_id.clone())
+            };
             self.active_session_id = Some(s.id.clone());
             self.ensure_terminal_for_session(session_id, None, cx);
             self.apply_matrix_throttling(cx);

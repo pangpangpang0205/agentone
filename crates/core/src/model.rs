@@ -119,6 +119,12 @@ pub struct Session {
     pub pinned: bool,
     pub sort_order: i64,
     pub worktree_path: Option<PathBuf>,
+    /// 是否为临时会话（纯内存态，不写入 SQLite，退出自动清理）。
+    #[serde(default)]
+    pub ephemeral: bool,
+    /// 临时会话专属的 `/tmp` 沙盒目录路径。
+    #[serde(default)]
+    pub scratch_dir: Option<PathBuf>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }

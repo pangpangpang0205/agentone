@@ -5,6 +5,7 @@ pub mod gemini_bridge;
 pub mod git;
 pub mod model;
 pub mod pty;
+pub mod scratch;
 pub mod storage;
 pub mod telemetry;
 

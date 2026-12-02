@@ -17,6 +17,7 @@ pub fn render_titlebar(view: &WorkbenchView, cx: &mut Context<WorkbenchView>) ->
         .unwrap_or_else(|| ("--".to_string(), false));
 
     let active_sess = view.active_session();
+    let is_ephemeral = active_sess.is_some_and(|s| s.ephemeral);
     let is_running = active_sess.is_some_and(|s| s.status == SessionStatus::Running);
     let active_agent = active_sess
         .map(|s| s.agent)
@@ -77,7 +78,22 @@ pub fn render_titlebar(view: &WorkbenchView, cx: &mut Context<WorkbenchView>) ->
                         .items_center()
                         .gap(px(10.))
                         .child(render_sidebar_toggle_button(is_sidebar_open, cx))
-                        .child(
+                        .child(if is_ephemeral {
+                            div()
+                                .px(px(7.))
+                                .py(px(2.))
+                                .rounded(px(5.))
+                                .bg(Palette::accent_soft_bg())
+                                .border_1()
+                                .border_color(Palette::border_active())
+                                .flex()
+                                .items_center()
+                                .gap(px(4.))
+                                .text_xs()
+                                .text_color(Palette::speed_cyan())
+                                .child("⚡ 临时沙盒")
+                                .into_any_element()
+                        } else {
                             div()
                                 .flex()
                                 .items_center()
@@ -93,8 +109,9 @@ pub fn render_titlebar(view: &WorkbenchView, cx: &mut Context<WorkbenchView>) ->
                                             .font_weight(FontWeight::BOLD)
                                             .child("*"),
                                     )
-                                }),
-                        ),
+                                })
+                                .into_any_element()
+                        }),
                 )
                 // 中间一体化遥测胶囊条（模型+强度 | 5h/7d 迷你圆环 | Token·费用 | 速率）
                 .child(

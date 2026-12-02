@@ -43,7 +43,7 @@ pub fn render_dashboard(view: &WorkbenchView, cx: &mut Context<WorkbenchView>) -
             let sess_count = view
                 .sessions
                 .iter()
-                .filter(|s| s.project_id == p.id)
+                .filter(|s| !s.ephemeral && s.project_id == p.id)
                 .count();
 
             div()
@@ -101,12 +101,15 @@ pub fn render_dashboard(view: &WorkbenchView, cx: &mut Context<WorkbenchView>) -
         .iter()
         .map(|s| {
             let sid = s.id.clone();
-            let proj_name = view
-                .projects
-                .iter()
-                .find(|p| p.id == s.project_id)
-                .map(|p| p.name.as_str())
-                .unwrap_or("--");
+            let proj_name = if s.ephemeral {
+                "临时沙盒"
+            } else {
+                view.projects
+                    .iter()
+                    .find(|p| p.id == s.project_id)
+                    .map(|p| p.name.as_str())
+                    .unwrap_or("--")
+            };
             let st_color = match s.status {
                 SessionStatus::Running => Palette::status_running(),
                 SessionStatus::Ready => Palette::status_ready(),

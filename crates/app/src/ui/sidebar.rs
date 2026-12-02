@@ -1,4 +1,4 @@
-use crate::state::{ViewportMode, WorkbenchView, format_relative_time};
+use crate::state::{AgentPickerTarget, ViewportMode, WorkbenchView, format_relative_time};
 use crate::theme::Palette;
 use crate::ui::provider_icon::{render_provider_badge, render_provider_icon};
 use gpui_kit::component::input::Input;
@@ -7,7 +7,7 @@ use gpui_kit::*;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
-use workbench_core::model::{AgentKind, Project, SessionStatus};
+use workbench_core::model::{AgentKind, Project, Session, SessionStatus};
 
 /// 左侧边栏（默认 272px，复刻参考图：居中 One 品牌区、Dashboard/Matrix 切换、项目卡片与树形 L 连接线）。
 pub fn render_sidebar(view: &WorkbenchView, cx: &mut Context<WorkbenchView>) -> impl IntoElement {
@@ -196,6 +196,7 @@ pub fn render_sidebar(view: &WorkbenchView, cx: &mut Context<WorkbenchView>) -> 
                 .flex()
                 .flex_col()
                 .gap(px(8.))
+                .child(render_ephemeral_card(view, cx))
                 .children(project_cards)
                 .when(total_projects == 0, |el| {
                     el.child(
@@ -498,6 +499,438 @@ impl Render for DragPreview {
     }
 }
 
+fn render_ephemeral_card(
+    view: &WorkbenchView,
+    cx: &mut Context<WorkbenchView>,
+) -> impl IntoElement {
+    let eph_sessions: Vec<AnyElement> = view
+        .sessions
+        .iter()
+        .filter(|s| s.ephemeral)
+        .map(|s| render_session_row(view, s, cx))
+        .collect();
+    let count = eph_sessions.len();
+
+    div()
+        .id("ephemeral-card")
+        .w_full()
+        .min_w_0()
+        .rounded(px(9.))
+        .bg(Palette::bg_card())
+        .border_1()
+        .border_color(if count > 0 {
+            Palette::border_active()
+        } else {
+            Palette::border_subtle()
+        })
+        .overflow_hidden()
+        .child(
+            div()
+                .id("ephemeral-head")
+                .cursor_pointer()
+                .px(px(9.))
+                .py(px(7.))
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_1()
+                .hover(|s| s.bg(Palette::bg_card_hover()))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.toggle_collapse_ephemeral(cx);
+                }))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .flex()
+                        .items_center()
+                        .gap(px(5.))
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .text_xs()
+                                .text_color(Palette::text_muted())
+                                .child(if view.ephemeral_collapsed || count == 0 {
+                                    "›"
+                                } else {
+                                    "⌄"
+                                }),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(Palette::speed_cyan())
+                                .child("⚡"),
+                        )
+                        .child(
+                            div()
+                                .min_w_0()
+                                .overflow_hidden()
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(Palette::text_primary())
+                                .truncate()
+                                .child("临时会话"),
+                        )
+                        .when(count > 0, |el| {
+                            el.child(
+                                div()
+                                    .px(px(5.))
+                                    .py(px(1.))
+                                    .rounded(px(5.))
+                                    .bg(Palette::badge_soft_bg())
+                                    .text_xs()
+                                    .text_color(Palette::token_amber())
+                                    .child(format!("{count}")),
+                            )
+                        }),
+                )
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .gap(px(5.))
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(Palette::text_muted())
+                                .child("⇧⌘N"),
+                        )
+                        .child(
+                            div()
+                                .id("new-ephemeral-sess")
+                                .cursor_pointer()
+                                .w(px(20.))
+                                .h(px(20.))
+                                .rounded_full()
+                                .bg(Palette::bg_active())
+                                .border_1()
+                                .border_color(Palette::border_subtle())
+                                .hover(|s| s.border_color(Palette::accent_primary()))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .text_xs()
+                                .text_color(Palette::speed_cyan())
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.open_ephemeral_agent_picker(cx);
+                                }))
+                                .child("+"),
+                        ),
+                ),
+        )
+        .when(!view.ephemeral_collapsed && count > 0, |el| {
+            el.child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .border_t_1()
+                    .border_color(Palette::border_subtle())
+                    .px(px(8.))
+                    .py(px(6.))
+                    .pl(px(12.))
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.))
+                    .children(eph_sessions),
+            )
+        })
+}
+
+fn render_session_row(
+    view: &WorkbenchView,
+    s: &Session,
+    cx: &mut Context<WorkbenchView>,
+) -> AnyElement {
+    let sid = s.id.clone();
+    let sid_pin = s.id.clone();
+    let sid_rename = s.id.clone();
+    let sid_promote = s.id.clone();
+    let sid_resume = s.id.clone();
+    let sid_close = s.id.clone();
+    let sid_drop = s.id.clone();
+    let drag_sess = DragSession {
+        id: s.id.clone(),
+        title: s.title.clone(),
+    };
+    let is_active = view.mode == ViewportMode::Terminal
+        && view.active_session_id.as_deref() == Some(s.id.as_str());
+    let is_running = s.status == SessionStatus::Running;
+    let status_color = match s.status {
+        SessionStatus::Running => Palette::status_running_blue(),
+        SessionStatus::Ready => Palette::status_ready(),
+        SessionStatus::NeedsAttention => Palette::status_badge(),
+        SessionStatus::Exited => Palette::status_deleted(),
+    };
+    let status_label = match &s.model {
+        Some(m) => format!("{} · {m}", s.status.label()),
+        None => s.status.label().to_string(),
+    };
+    let rel_time = format_relative_time(s.updated_at);
+    let has_unread = view.unread_sessions.contains(&s.id);
+
+    // 外层容器绘制左侧 1px 垂直连接线 + 水平分支短线
+    div()
+        .w_full()
+        .min_w_0()
+        .flex()
+        .items_center()
+        .child(
+            div()
+                .w(px(12.))
+                .h_full()
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .child(div().w(px(1.)).h_full().bg(Palette::border_subtle()))
+                .child(div().w(px(9.)).h(px(1.)).bg(Palette::border_subtle())),
+        )
+        .child(
+            div()
+                .id(SharedString::from(format!("sess-{}", s.id)))
+                .flex_1()
+                .min_w_0()
+                .overflow_hidden()
+                .cursor_pointer()
+                .px_2()
+                .py(px(7.))
+                .rounded(px(7.))
+                .bg(if is_active {
+                    Palette::bg_active()
+                } else {
+                    gpui_kit::transparent_black()
+                })
+                .border_1()
+                .border_color(if is_active {
+                    Palette::border_active()
+                } else {
+                    gpui_kit::transparent_black()
+                })
+                .hover(|st| st.bg(Palette::bg_card_hover()))
+                .on_drag(drag_sess, |drag, _, _, cx| {
+                    cx.new(|_| DragPreview {
+                        label: drag.title.clone(),
+                    })
+                })
+                .drag_over::<DragSession>(|style, _, _, _| {
+                    style.border_t_2().border_color(Palette::accent_primary())
+                })
+                .on_drop(cx.listener(move |this, drag: &DragSession, _, cx| {
+                    this.reorder_session(&drag.id, &sid_drop, cx);
+                }))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.select_session(&sid, cx);
+                }))
+                .child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_1()
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .overflow_hidden()
+                                .flex()
+                                .items_center()
+                                .gap(px(7.))
+                                .child(render_provider_badge(
+                                    s.agent, 22., 14., 6., is_active,
+                                ))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .overflow_hidden()
+                                        .text_xs()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(Palette::text_primary())
+                                        .truncate()
+                                        .child(s.title.clone()),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .flex()
+                                .items_center()
+                                .gap(px(2.))
+                                .when(has_unread, |el| {
+                                    el.child(
+                                        div()
+                                            .w(px(7.))
+                                            .h(px(7.))
+                                            .flex_shrink_0()
+                                            .rounded_full()
+                                            .bg(Palette::status_deleted()),
+                                    )
+                                })
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(Palette::text_muted())
+                                        .whitespace_nowrap()
+                                        .child(rel_time),
+                                )
+                                .child(
+                                    div()
+                                        .id(SharedString::from(format!("ren-s-{}", s.id)))
+                                        .cursor_pointer()
+                                        .px(px(2.))
+                                        .rounded(px(3.))
+                                        .text_xs()
+                                        .text_color(Palette::text_muted())
+                                        .hover(|st| st.bg(Palette::bg_active()))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            this.open_rename_session(&sid_rename, cx);
+                                        }))
+                                        .child("✎"),
+                                )
+                                .when(s.ephemeral, |el| {
+                                    el.child(
+                                        div()
+                                            .id(SharedString::from(format!("promote-s-{}", s.id)))
+                                            .cursor_pointer()
+                                            .px(px(4.))
+                                            .rounded(px(3.))
+                                            .bg(Palette::accent_soft_bg())
+                                            .text_size(px(10.5))
+                                            .text_color(Palette::accent_primary())
+                                            .hover(|st| st.bg(Palette::bg_active()))
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                this.open_promote_session(&sid_promote, cx);
+                                            }))
+                                            .child("存"),
+                                    )
+                                })
+                                .when(!s.ephemeral, |el| {
+                                    el.child(
+                                        div()
+                                            .id(SharedString::from(format!("pin-s-{}", s.id)))
+                                            .cursor_pointer()
+                                            .px(px(2.))
+                                            .rounded(px(3.))
+                                            .text_xs()
+                                            .text_color(if s.pinned {
+                                                Palette::accent_primary()
+                                            } else {
+                                                Palette::text_muted()
+                                            })
+                                            .hover(|st| st.bg(Palette::bg_active()))
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                this.toggle_pin_session(&sid_pin, cx);
+                                            }))
+                                            .child("★"),
+                                    )
+                                    .child(
+                                        div()
+                                            .id(SharedString::from(format!("res-{}", s.id)))
+                                            .cursor_pointer()
+                                            .px(px(2.))
+                                            .rounded(px(3.))
+                                            .text_xs()
+                                            .text_color(Palette::text_muted())
+                                            .hover(|st| st.bg(Palette::bg_active()))
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                this.resume_session(&sid_resume, cx);
+                                            }))
+                                            .child("↻"),
+                                    )
+                                })
+                                .child(
+                                    div()
+                                        .id(SharedString::from(format!("cls-{}", s.id)))
+                                        .cursor_pointer()
+                                        .px(px(3.))
+                                        .rounded(px(3.))
+                                        .text_xs()
+                                        .text_color(Palette::text_muted())
+                                        .hover(|st| st.bg(Palette::bg_active()))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            this.request_close_session(&sid_close, cx);
+                                        }))
+                                        .child("×"),
+                                ),
+                        ),
+                )
+                .child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .mt(px(3.))
+                        .pl(px(24.))
+                        .flex()
+                        .items_center()
+                        .gap(px(5.))
+                        .text_xs()
+                        .text_color(if is_running {
+                            Palette::status_running_blue()
+                        } else {
+                            Palette::text_muted()
+                        })
+                        .child(if is_running {
+                            div()
+                                .flex_shrink_0()
+                                .text_color(status_color)
+                                .child("⠿")
+                                .into_any_element()
+                        } else {
+                            div()
+                                .w(px(5.))
+                                .h(px(5.))
+                                .flex_shrink_0()
+                                .rounded_full()
+                                .bg(status_color)
+                                .into_any_element()
+                        })
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .overflow_hidden()
+                                .truncate()
+                                .child(status_label),
+                        )
+                        .when(s.ephemeral, |el| {
+                            el.child(
+                                div()
+                                    .flex_shrink_0()
+                                    .px(px(4.))
+                                    .rounded(px(3.))
+                                    .bg(Palette::badge_soft_bg())
+                                    .text_color(Palette::token_amber())
+                                    .child("TMP"),
+                            )
+                        })
+                        .when(s.worktree_path.is_some(), |el| {
+                            el.child(
+                                div()
+                                    .flex_shrink_0()
+                                    .px(px(4.))
+                                    .rounded(px(3.))
+                                    .bg(Palette::accent_soft_bg())
+                                    .text_color(Palette::speed_cyan())
+                                    .child("WT"),
+                            )
+                        }),
+                ),
+        )
+        .into_any_element()
+}
+
 fn render_project_card(
     view: &WorkbenchView,
     proj: &Project,
@@ -529,260 +962,8 @@ fn render_project_card(
     let proj_sessions: Vec<AnyElement> = view
         .sessions
         .iter()
-        .filter(|s| s.project_id == proj.id)
-        .map(|s| {
-            let sid = s.id.clone();
-            let sid_pin = s.id.clone();
-            let sid_rename = s.id.clone();
-            let sid_resume = s.id.clone();
-            let sid_close = s.id.clone();
-            let sid_drop = s.id.clone();
-            let drag_sess = DragSession {
-                id: s.id.clone(),
-                title: s.title.clone(),
-            };
-            let is_active = view.mode == ViewportMode::Terminal
-                && view.active_session_id.as_deref() == Some(s.id.as_str());
-            let is_running = s.status == SessionStatus::Running;
-            let status_color = match s.status {
-                SessionStatus::Running => Palette::status_running_blue(),
-                SessionStatus::Ready => Palette::status_ready(),
-                SessionStatus::NeedsAttention => Palette::status_badge(),
-                SessionStatus::Exited => Palette::status_deleted(),
-            };
-            let status_label = match &s.model {
-                Some(m) => format!("{} · {m}", s.status.label()),
-                None => s.status.label().to_string(),
-            };
-            let rel_time = format_relative_time(s.updated_at);
-            let has_unread = view.unread_sessions.contains(&s.id);
-
-            // 外层容器绘制左侧 1px 垂直连接线 + 水平分支短线
-            div()
-                .w_full()
-                .min_w_0()
-                .flex()
-                .items_center()
-                .child(
-                    div()
-                        .w(px(12.))
-                        .h_full()
-                        .flex_shrink_0()
-                        .flex()
-                        .items_center()
-                        .child(div().w(px(1.)).h_full().bg(Palette::border_subtle()))
-                        .child(div().w(px(9.)).h(px(1.)).bg(Palette::border_subtle())),
-                )
-                .child(
-                    div()
-                        .id(SharedString::from(format!("sess-{}", s.id)))
-                        .flex_1()
-                        .min_w_0()
-                        .overflow_hidden()
-                        .cursor_pointer()
-                        .px_2()
-                        .py(px(7.))
-                        .rounded(px(7.))
-                        .bg(if is_active {
-                            Palette::bg_active()
-                        } else {
-                            gpui_kit::transparent_black()
-                        })
-                        .border_1()
-                        .border_color(if is_active {
-                            Palette::border_active()
-                        } else {
-                            gpui_kit::transparent_black()
-                        })
-                        .hover(|st| st.bg(Palette::bg_card_hover()))
-                        .on_drag(drag_sess, |drag, _, _, cx| {
-                            cx.new(|_| DragPreview {
-                                label: drag.title.clone(),
-                            })
-                        })
-                        .drag_over::<DragSession>(|style, _, _, _| {
-                            style.border_t_2().border_color(Palette::accent_primary())
-                        })
-                        .on_drop(cx.listener(move |this, drag: &DragSession, _, cx| {
-                            this.reorder_session(&drag.id, &sid_drop, cx);
-                        }))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.select_session(&sid, cx);
-                        }))
-                        .child(
-                            div()
-                                .w_full()
-                                .min_w_0()
-                                .flex()
-                                .items_center()
-                                .justify_between()
-                                .gap_1()
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .overflow_hidden()
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(7.))
-                                        .child(render_provider_badge(
-                                            s.agent, 22., 14., 6., is_active,
-                                        ))
-                                        .child(
-                                            div()
-                                                .flex_1()
-                                                .min_w_0()
-                                                .overflow_hidden()
-                                                .text_xs()
-                                                .font_weight(FontWeight::MEDIUM)
-                                                .text_color(Palette::text_primary())
-                                                .truncate()
-                                                .child(s.title.clone()),
-                                        ),
-                                )
-                                .child(
-                                    div()
-                                        .flex_shrink_0()
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(2.))
-                                        .when(has_unread, |el| {
-                                            el.child(
-                                                div()
-                                                    .w(px(7.))
-                                                    .h(px(7.))
-                                                    .flex_shrink_0()
-                                                    .rounded_full()
-                                                    .bg(Palette::status_deleted()),
-                                            )
-                                        })
-                                        .child(
-                                            div()
-                                                .text_xs()
-                                                .text_color(Palette::text_muted())
-                                                .whitespace_nowrap()
-                                                .child(rel_time),
-                                        )
-                                        .child(
-                                            div()
-                                                .id(SharedString::from(format!("ren-s-{}", s.id)))
-                                                .cursor_pointer()
-                                                .px(px(2.))
-                                                .rounded(px(3.))
-                                                .text_xs()
-                                                .text_color(Palette::text_muted())
-                                                .hover(|st| st.bg(Palette::bg_active()))
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    cx.stop_propagation();
-                                                    this.open_rename_session(&sid_rename, cx);
-                                                }))
-                                                .child("✎"),
-                                        )
-                                        .child(
-                                            div()
-                                                .id(SharedString::from(format!("pin-s-{}", s.id)))
-                                                .cursor_pointer()
-                                                .px(px(2.))
-                                                .rounded(px(3.))
-                                                .text_xs()
-                                                .text_color(if s.pinned {
-                                                    Palette::accent_primary()
-                                                } else {
-                                                    Palette::text_muted()
-                                                })
-                                                .hover(|st| st.bg(Palette::bg_active()))
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    cx.stop_propagation();
-                                                    this.toggle_pin_session(&sid_pin, cx);
-                                                }))
-                                                .child("★"),
-                                        )
-                                        .child(
-                                            div()
-                                                .id(SharedString::from(format!("res-{}", s.id)))
-                                                .cursor_pointer()
-                                                .px(px(2.))
-                                                .rounded(px(3.))
-                                                .text_xs()
-                                                .text_color(Palette::text_muted())
-                                                .hover(|st| st.bg(Palette::bg_active()))
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    cx.stop_propagation();
-                                                    this.resume_session(&sid_resume, cx);
-                                                }))
-                                                .child("↻"),
-                                        )
-                                        .child(
-                                            div()
-                                                .id(SharedString::from(format!("cls-{}", s.id)))
-                                                .cursor_pointer()
-                                                .px(px(3.))
-                                                .rounded(px(3.))
-                                                .text_xs()
-                                                .text_color(Palette::text_muted())
-                                                .hover(|st| st.bg(Palette::bg_active()))
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    cx.stop_propagation();
-                                                    this.request_close_session(&sid_close, cx);
-                                                }))
-                                                .child("×"),
-                                        ),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .w_full()
-                                .min_w_0()
-                                .overflow_hidden()
-                                .mt(px(3.))
-                                .pl(px(24.))
-                                .flex()
-                                .items_center()
-                                .gap(px(5.))
-                                .text_xs()
-                                .text_color(if is_running {
-                                    Palette::status_running_blue()
-                                } else {
-                                    Palette::text_muted()
-                                })
-                                .child(if is_running {
-                                    div()
-                                        .flex_shrink_0()
-                                        .text_color(status_color)
-                                        .child("⠿")
-                                        .into_any_element()
-                                } else {
-                                    div()
-                                        .w(px(5.))
-                                        .h(px(5.))
-                                        .flex_shrink_0()
-                                        .rounded_full()
-                                        .bg(status_color)
-                                        .into_any_element()
-                                })
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .overflow_hidden()
-                                        .truncate()
-                                        .child(status_label),
-                                )
-                                .when(s.worktree_path.is_some(), |el| {
-                                    el.child(
-                                        div()
-                                            .flex_shrink_0()
-                                            .px(px(4.))
-                                            .rounded(px(3.))
-                                            .bg(Palette::accent_soft_bg())
-                                            .text_color(Palette::speed_cyan())
-                                            .child("WT"),
-                                    )
-                                }),
-                        ),
-                )
-                .into_any_element()
-        })
+        .filter(|s| !s.ephemeral && s.project_id == proj.id)
+        .map(|s| render_session_row(view, s, cx))
         .collect();
 
     div()
@@ -1087,13 +1268,24 @@ pub fn render_modals(view: &WorkbenchView, cx: &mut Context<WorkbenchView>) -> O
     let mut subtle_btn_hover: Hsla = rgb(0xffffff).into();
     subtle_btn_hover.a = 0.14;
 
-    if let Some(pid) = view.agent_picker_project_id.clone() {
-        let proj_name = view
-            .projects
-            .iter()
-            .find(|p| p.id == pid)
-            .map(|p| p.name.clone())
-            .unwrap_or_else(|| "当前项目".to_string());
+    if let Some(target) = view.agent_picker_target.clone() {
+        let is_ephemeral = matches!(target, AgentPickerTarget::Ephemeral);
+        let modal_title = if is_ephemeral {
+            "新建临时会话"
+        } else {
+            "新建会话"
+        };
+        let subtitle = match &target {
+            AgentPickerTarget::Project(pid) => view
+                .projects
+                .iter()
+                .find(|p| p.id == *pid)
+                .map(|p| p.name.clone())
+                .unwrap_or_else(|| "当前项目".to_string()),
+            AgentPickerTarget::Ephemeral => {
+                "独立 /tmp 沙盒 · 不落盘 · 退出自动清理".to_string()
+            }
+        };
 
         let all_agents = AgentKind::all();
         let last_idx = all_agents.len().saturating_sub(1);
@@ -1102,7 +1294,7 @@ pub fn render_modals(view: &WorkbenchView, cx: &mut Context<WorkbenchView>) -> O
             .enumerate()
             .map(|(idx, &kind)| {
                 let adapter = view.agents.get(kind);
-                let pid_c = pid.clone();
+                let target_c = target.clone();
 
                 div()
                     .id(SharedString::from(format!("pick-agent-{}", kind.as_str())))
@@ -1116,8 +1308,13 @@ pub fn render_modals(view: &WorkbenchView, cx: &mut Context<WorkbenchView>) -> O
                     .flex()
                     .items_center()
                     .justify_between()
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.create_session_for_project(&pid_c, kind, cx);
+                    .on_click(cx.listener(move |this, _, _, cx| match &target_c {
+                        AgentPickerTarget::Project(pid) => {
+                            this.create_session_for_project(pid, kind, cx);
+                        }
+                        AgentPickerTarget::Ephemeral => {
+                            this.create_ephemeral_session(kind, cx);
+                        }
                     }))
                     .child(
                         div()
@@ -1195,13 +1392,13 @@ pub fn render_modals(view: &WorkbenchView, cx: &mut Context<WorkbenchView>) -> O
                                         .text_sm()
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(Palette::text_primary())
-                                        .child("新建会话"),
+                                        .child(modal_title),
                                 )
                                 .child(
                                     div()
                                         .text_xs()
                                         .text_color(Palette::text_muted())
-                                        .child(proj_name),
+                                        .child(subtitle),
                                 )
                                 .child(
                                     div()
@@ -1230,66 +1427,68 @@ pub fn render_modals(view: &WorkbenchView, cx: &mut Context<WorkbenchView>) -> O
                         .when_some(view.new_session_name_input.clone(), |el, inp| {
                             el.child(Input::new(&inp))
                         })
-                        // macOS 原生药丸 Switch 开关（Worktree 隔离）
-                        .child(
-                            div()
-                                .id("toggle-new-worktree")
-                                .cursor_pointer()
-                                .px_3()
-                                .py(px(9.))
-                                .rounded(px(10.))
-                                .bg(rgb(0x222738))
-                                .border_1()
-                                .border_color(subtle_row_sep)
-                                .flex()
-                                .items_center()
-                                .justify_between()
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.toggle_new_session_worktree(cx);
-                                }))
-                                .child(
-                                    div()
-                                        .flex()
-                                        .flex_col()
-                                        .gap(px(1.))
-                                        .child(
-                                            div()
-                                                .text_xs()
-                                                .font_weight(FontWeight::MEDIUM)
-                                                .text_color(Palette::text_primary())
-                                                .child("独立 Git Worktree"),
-                                        )
-                                        .child(
-                                            div()
-                                                .text_xs()
-                                                .text_color(Palette::text_muted())
-                                                .child("与主工作区隔离，关闭会话自动清理"),
-                                        ),
-                                )
-                                .child(
-                                    div()
-                                        .w(px(34.))
-                                        .h(px(20.))
-                                        .p(px(2.))
-                                        .rounded_full()
-                                        .bg(if wt_on {
-                                            rgb(0x30d158)
-                                        } else {
-                                            rgb(0x3a4156)
-                                        })
-                                        .flex()
-                                        .items_center()
-                                        .when(wt_on, |el| el.justify_end())
-                                        .child(
-                                            div()
-                                                .w(px(16.))
-                                                .h(px(16.))
-                                                .rounded_full()
-                                                .bg(rgb(0xffffff))
-                                                .shadow_sm(),
-                                        ),
-                                ),
-                        )
+                        // macOS 原生药丸 Switch 开关（仅项目会话提供 Worktree 隔离）
+                        .when(!is_ephemeral, |el| {
+                            el.child(
+                                div()
+                                    .id("toggle-new-worktree")
+                                    .cursor_pointer()
+                                    .px_3()
+                                    .py(px(9.))
+                                    .rounded(px(10.))
+                                    .bg(rgb(0x222738))
+                                    .border_1()
+                                    .border_color(subtle_row_sep)
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.toggle_new_session_worktree(cx);
+                                    }))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(1.))
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(Palette::text_primary())
+                                                    .child("独立 Git Worktree"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(Palette::text_muted())
+                                                    .child("与主工作区隔离，关闭会话自动清理"),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .w(px(34.))
+                                            .h(px(20.))
+                                            .p(px(2.))
+                                            .rounded_full()
+                                            .bg(if wt_on {
+                                                rgb(0x30d158)
+                                            } else {
+                                                rgb(0x3a4156)
+                                            })
+                                            .flex()
+                                            .items_center()
+                                            .when(wt_on, |el| el.justify_end())
+                                            .child(
+                                                div()
+                                                    .w(px(16.))
+                                                    .h(px(16.))
+                                                    .rounded_full()
+                                                    .bg(rgb(0xffffff))
+                                                    .shadow_sm(),
+                                            ),
+                                    ),
+                            )
+                        })
                         // Inset Grouped 适配器列表
                         .child(
                             div()
@@ -1423,15 +1622,183 @@ pub fn render_modals(view: &WorkbenchView, cx: &mut Context<WorkbenchView>) -> O
         );
     }
 
+    if let Some(sid) = view.promote_session_id.clone() {
+        let sess_title = view
+            .sessions
+            .iter()
+            .find(|s| s.id == sid)
+            .map(|s| s.title.clone())
+            .unwrap_or_else(|| "临时会话".to_string());
+        let last_idx = view.projects.len().saturating_sub(1);
+        let proj_rows: Vec<AnyElement> = view
+            .projects
+            .iter()
+            .enumerate()
+            .map(|(idx, p)| {
+                let sid_c = sid.clone();
+                let pid_c = p.id.clone();
+                div()
+                    .id(SharedString::from(format!("promote-proj-{}", p.id)))
+                    .cursor_pointer()
+                    .px_3()
+                    .py(px(9.))
+                    .when(idx < last_idx, |el| {
+                        el.border_b_1().border_color(subtle_row_sep)
+                    })
+                    .hover(|s| s.bg(subtle_btn_bg))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.promote_session_to_project(&sid_c, &pid_c, cx);
+                    }))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(Palette::text_primary())
+                            .truncate()
+                            .child(p.name.clone()),
+                    )
+                    .child(div().text_xs().text_color(Palette::text_muted()).child("›"))
+                    .into_any_element()
+            })
+            .collect();
+        let sid_new_dir = sid.clone();
+
+        return Some(
+            div()
+                .id("promote-sess-backdrop")
+                .track_focus(&view.modal_focus_handle)
+                .key_context("Modal")
+                .absolute()
+                .inset_0()
+                .bg(backdrop)
+                .flex()
+                .items_center()
+                .justify_center()
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.dismiss_modals(cx);
+                }))
+                .child(
+                    div()
+                        .id("promote-sess-box")
+                        .w(px(340.))
+                        .rounded(px(14.))
+                        .bg(rgb(0x1b1f2c))
+                        .border_1()
+                        .border_color(glass_border)
+                        .shadow_xl()
+                        .p_4()
+                        .flex()
+                        .flex_col()
+                        .gap_3()
+                        .on_click(cx.listener(|_, _, _, cx| {
+                            cx.stop_propagation();
+                        }))
+                        .child(
+                            div()
+                                .relative()
+                                .flex()
+                                .flex_col()
+                                .items_center()
+                                .gap(px(2.))
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(Palette::text_primary())
+                                        .child("保留临时会话"),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(Palette::text_muted())
+                                        .truncate()
+                                        .child(format!("将「{sess_title}」归入持久项目")),
+                                )
+                                .child(
+                                    div()
+                                        .id("close-promote-btn")
+                                        .cursor_pointer()
+                                        .absolute()
+                                        .right_0()
+                                        .top_0()
+                                        .w(px(22.))
+                                        .h(px(22.))
+                                        .rounded_full()
+                                        .bg(subtle_btn_bg)
+                                        .hover(|s| s.bg(subtle_btn_hover))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .text_xs()
+                                        .text_color(Palette::text_muted())
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.dismiss_modals(cx);
+                                        }))
+                                        .child("✕"),
+                                ),
+                        )
+                        .when(!proj_rows.is_empty(), |el| {
+                            el.child(
+                                div()
+                                    .rounded(px(10.))
+                                    .bg(rgb(0x222738))
+                                    .border_1()
+                                    .border_color(subtle_row_sep)
+                                    .overflow_hidden()
+                                    .flex()
+                                    .flex_col()
+                                    .children(proj_rows),
+                            )
+                        })
+                        .child(
+                            div()
+                                .id("promote-pick-dir")
+                                .cursor_pointer()
+                                .px_3()
+                                .py(px(9.))
+                                .rounded(px(10.))
+                                .bg(subtle_btn_bg)
+                                .border_1()
+                                .border_color(subtle_row_sep)
+                                .hover(|s| s.bg(subtle_btn_hover))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(Palette::accent_primary())
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.promote_session_to_new_folder(&sid_new_dir, cx);
+                                }))
+                                .child("+ 选择本地目录作为新项目…"),
+                        ),
+                )
+                .into_any_element(),
+        );
+    }
+
     if let Some(sid) = view.confirm_close_session_id.as_deref() {
         let sess = view.sessions.iter().find(|s| s.id == sid);
         let title = sess
             .map(|s| s.title.clone())
             .unwrap_or_else(|| "当前会话".to_string());
+        let is_ephemeral = sess.is_some_and(|s| s.ephemeral);
         let has_worktree = sess.is_some_and(|s| s.worktree_path.is_some());
         let agent_kind = sess.map(|s| s.agent).unwrap_or(AgentKind::Antigravity);
 
-        let desc = if has_worktree {
+        let modal_title = if is_ephemeral {
+            "关闭临时会话"
+        } else {
+            "关闭会话"
+        };
+        let desc = if is_ephemeral {
+            "将停止运行中的进程，并自动清理该会话的临时沙盒目录。"
+        } else if has_worktree {
             "将停止运行中的进程，并自动清理该会话关联的独立 Git Worktree。"
         } else {
             "将停止运行中的进程并关闭此终端，关闭后无法恢复当前输出。"
@@ -1526,7 +1893,7 @@ pub fn render_modals(view: &WorkbenchView, cx: &mut Context<WorkbenchView>) -> O
                                                                 .text_sm()
                                                                 .font_weight(FontWeight::SEMIBOLD)
                                                                 .text_color(Palette::text_primary())
-                                                                .child("关闭会话"),
+                                                                .child(modal_title),
                                                         )
                                                         .child(
                                                             div()

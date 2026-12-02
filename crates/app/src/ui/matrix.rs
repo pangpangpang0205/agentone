@@ -25,12 +25,15 @@ pub fn render_matrix(view: &WorkbenchView, cx: &mut Context<WorkbenchView>) -> i
                 SessionStatus::NeedsAttention => Palette::status_badge(),
                 SessionStatus::Exited => Palette::status_deleted(),
             };
-            let proj_name = view
-                .projects
-                .iter()
-                .find(|p| p.id == s.project_id)
-                .map(|p| p.name.as_str())
-                .unwrap_or("");
+            let proj_name = if s.ephemeral {
+                "临时沙盒"
+            } else {
+                view.projects
+                    .iter()
+                    .find(|p| p.id == s.project_id)
+                    .map(|p| p.name.as_str())
+                    .unwrap_or("")
+            };
 
             let body: AnyElement = if let Some(term) = view.terminals.get(&s.id).cloned() {
                 div().flex_1().min_h_0().size_full().child(term).into_any_element()
@@ -102,6 +105,16 @@ pub fn render_matrix(view: &WorkbenchView, cx: &mut Context<WorkbenchView>) -> i
                                         .text_color(Palette::text_muted())
                                         .child(proj_name.to_string()),
                                 )
+                                .when(s.ephemeral, |el| {
+                                    el.child(
+                                        div()
+                                            .px(px(4.))
+                                            .rounded(px(3.))
+                                            .bg(Palette::badge_soft_bg())
+                                            .text_color(Palette::token_amber())
+                                            .child("TMP"),
+                                    )
+                                })
                                 .when(s.worktree_path.is_some(), |el| {
                                     el.child(
                                         div()
