@@ -1,3 +1,4 @@
+use crate::ui::dashboard::SystemLoadCardView;
 use crate::ui::sidebar::BrandGlareView;
 use crate::ui::titlebar::TitlebarGlowView;
 use chrono::{DateTime, Utc};
@@ -121,9 +122,10 @@ pub struct WorkbenchView {
     pub toast_expires_at_ms: i64,
     /// 仅在 About 弹层打开时推进的星轨动画相位（弧度）。
     pub glare_phase: f32,
-    /// 独立局部重绘的顶栏流光与侧边栏品牌炫光子实体（避免触发根视图 20fps 重建）。
+    /// 独立局部重绘的顶栏流光、侧边栏品牌炫光与系统负载动态卡片子实体（避免触发根视图 20fps 重建）。
     pub titlebar_glow: Entity<TitlebarGlowView>,
     pub brand_glare: Entity<BrandGlareView>,
+    pub load_chart: Entity<SystemLoadCardView>,
     /// 缓存上次已解析的活跃终端 `(session_id, generation)`，空闲终端跳过重复 `visible_text()` 扫描。
     last_parsed_terminal_gen: Option<(String, u64)>,
     /// 缓存各会话上次「需要人工介入」检测对应的终端 `generation`，避免静止终端重复扫描。
@@ -392,7 +394,8 @@ impl WorkbenchView {
 
         let titlebar_glow = cx.new(TitlebarGlowView::new);
         let self_weak = cx.entity().downgrade();
-        let brand_glare = cx.new(|cx| BrandGlareView::new(self_weak, cx));
+        let brand_glare = cx.new(|cx| BrandGlareView::new(self_weak.clone(), cx));
+        let load_chart = cx.new(|cx| SystemLoadCardView::new(self_weak, cx));
 
         let mut view = Self {
             store,
@@ -440,6 +443,7 @@ impl WorkbenchView {
             glare_phase: 0.0,
             titlebar_glow,
             brand_glare,
+            load_chart,
             last_parsed_terminal_gen: None,
             last_attention_gen: HashMap::new(),
         };
