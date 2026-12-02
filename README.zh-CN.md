@@ -80,7 +80,7 @@
 自动识别 Apple Silicon（`arm64`）或 Intel（`x86_64`），拉取最新 GitHub Release、校验 SHA256、覆盖安装到 `/Applications/Agentone.app` 并自动清理隔离属性（升级无需再手动执行 `xattr -cr`）：
 
 ```bash
-curl -fsSL [https://raw.githubusercontent.com/pangpangpang0205/agentone/main/scripts/install.sh](https://raw.githubusercontent.com/pangpangpang0205/agentone/main/scripts/install.sh) | bash
+curl -fsSL https://raw.githubusercontent.com/pangpangpang0205/agentone/main/scripts/install.sh | bash
 
 ### 环境要求
 - **macOS 13+**（Apple Silicon / Intel）
