@@ -16,12 +16,39 @@ pub fn render_sidebar(view: &WorkbenchView, cx: &mut Context<WorkbenchView>) -> 
     let running_count = view.running_session_count();
     let is_dashboard = view.mode == ViewportMode::Dashboard;
     let is_matrix = view.mode == ViewportMode::Matrix;
+    let has_drag = cx.has_active_drag();
+    let active_project_slot = if has_drag {
+        view.project_drop_slot
+    } else {
+        None
+    };
+    let active_session_slot = if has_drag {
+        view.session_drop_slot.clone()
+    } else {
+        None
+    };
 
-    let project_cards: Vec<AnyElement> = view
-        .projects
-        .iter()
-        .map(|proj| render_project_card(view, proj, cx).into_any_element())
-        .collect();
+    let mut project_items: Vec<AnyElement> = Vec::with_capacity(total_projects * 2 + 1);
+    if total_projects > 0 {
+        project_items.push(render_project_drop_slot(
+            0,
+            active_project_slot == Some(0),
+            14.,
+            cx,
+        ));
+        for (idx, proj) in view.projects.iter().enumerate() {
+            project_items.push(
+                render_project_card(view, proj, idx, active_session_slot.as_ref(), cx)
+                    .into_any_element(),
+            );
+            project_items.push(render_project_drop_slot(
+                idx + 1,
+                active_project_slot == Some(idx + 1),
+                14.,
+                cx,
+            ));
+        }
+    }
 
     div()
         .w(px(view.sidebar_width))
@@ -185,7 +212,7 @@ pub fn render_sidebar(view: &WorkbenchView, cx: &mut Context<WorkbenchView>) -> 
                         ),
                 ),
         )
-        // 4. 可滚动项目卡片列表（参考 UI：拉大项目卡片间距，搭配大圆角与半透明玻璃质感）
+        // 4. 可滚动项目卡片列表（间隔处内置 14px 拖拽插入槽位，悬停时在间隔处亮起光条）
         .child(
             div()
                 .id("projects-scroll")
@@ -196,12 +223,22 @@ pub fn render_sidebar(view: &WorkbenchView, cx: &mut Context<WorkbenchView>) -> 
                 .pb_4()
                 .flex()
                 .flex_col()
-                .gap(px(14.))
-                .child(render_ephemeral_card(view, cx))
-                .children(project_cards)
+                .on_drag_move::<DragProject>(cx.listener(|this, event: &DragMoveEvent<DragProject>, _, cx| {
+                    if !event.bounds.contains(&event.event.position) {
+                        this.set_project_drop_slot(None, cx);
+                    }
+                }))
+                .on_drag_move::<DragSession>(cx.listener(|this, event: &DragMoveEvent<DragSession>, _, cx| {
+                    if !event.bounds.contains(&event.event.position) {
+                        this.set_session_drop_slot(None, cx);
+                    }
+                }))
+                .child(render_ephemeral_card(view, active_session_slot.as_ref(), cx))
+                .children(project_items)
                 .when(total_projects == 0, |el| {
                     el.child(
                         div()
+                            .mt(px(14.))
                             .p_3()
                             .rounded(px(12.))
                             .bg(Palette::project_card_bg())
@@ -500,17 +537,151 @@ impl Render for DragPreview {
     }
 }
 
+/// 拖拽重排时的间隔亮光插入线（左端光点 + 柔光光晕 + 高亮核心光束）。
+fn render_gap_glow_line(is_session: bool) -> AnyElement {
+    let mut halo_bg: Hsla = Palette::accent_primary();
+    halo_bg.a = 0.24;
+    let core_h = if is_session { px(2.) } else { px(2.5) };
+    let halo_h = if is_session { px(6.) } else { px(8.) };
+    let dot_sz = if is_session { px(5.) } else { px(6.) };
+
+    div()
+        .relative()
+        .w_full()
+        .h(halo_h)
+        .flex()
+        .items_center()
+        .child(
+            div()
+                .absolute()
+                .inset_0()
+                .rounded_full()
+                .bg(halo_bg),
+        )
+        .child(
+            div()
+                .relative()
+                .w(dot_sz)
+                .h(dot_sz)
+                .flex_shrink_0()
+                .rounded_full()
+                .bg(rgb(0x93c5fd))
+                .shadow_sm(),
+        )
+        .child(
+            div()
+                .relative()
+                .flex_1()
+                .h(core_h)
+                .rounded_full()
+                .bg(rgb(0x6cb6ff))
+                .shadow_sm(),
+        )
+        .into_any_element()
+}
+
+fn render_project_drop_slot(
+    slot: usize,
+    active: bool,
+    height_px: f32,
+    cx: &mut Context<WorkbenchView>,
+) -> AnyElement {
+    div()
+        .id(SharedString::from(format!("proj-drop-slot-{slot}")))
+        .w_full()
+        .h(px(height_px))
+        .flex()
+        .items_center()
+        .on_drag_move::<DragProject>(cx.listener(move |this, event: &DragMoveEvent<DragProject>, _, cx| {
+            if !event.bounds.contains(&event.event.position) {
+                return;
+            }
+            let drag_id = &event.drag(cx).id;
+            let is_noop = this
+                .projects
+                .iter()
+                .position(|p| &p.id == drag_id)
+                .is_some_and(|fi| slot == fi || slot == fi + 1);
+            this.set_project_drop_slot(if is_noop { None } else { Some(slot) }, cx);
+        }))
+        .on_drop(cx.listener(move |this, drag: &DragProject, _, cx| {
+            this.reorder_project_to_slot(&drag.id, slot, cx);
+        }))
+        .when(active, |el| el.child(render_gap_glow_line(false)))
+        .into_any_element()
+}
+
+fn render_session_drop_slot(
+    group_project_id: Option<String>,
+    slot: usize,
+    active: bool,
+    cx: &mut Context<WorkbenchView>,
+) -> AnyElement {
+    let group_id_str = group_project_id.as_deref().unwrap_or("ephemeral");
+    let id = SharedString::from(format!("sess-drop-slot-{group_id_str}-{slot}"));
+    let group_move = group_project_id.clone();
+    let group_drop = group_project_id;
+
+    div()
+        .id(id)
+        .w_full()
+        .h(px(6.))
+        .pl(px(12.))
+        .flex()
+        .items_center()
+        .on_drag_move::<DragSession>(cx.listener(move |this, event: &DragMoveEvent<DragSession>, _, cx| {
+            if !event.bounds.contains(&event.event.position) {
+                return;
+            }
+            let drag_id = &event.drag(cx).id;
+            let from_pos = this
+                .sessions
+                .iter()
+                .filter(|s| match group_move.as_deref() {
+                    None => s.ephemeral,
+                    Some(pid) => !s.ephemeral && s.project_id == pid,
+                })
+                .position(|s| &s.id == drag_id);
+            let Some(fi) = from_pos else {
+                return;
+            };
+            let next = if slot == fi || slot == fi + 1 {
+                None
+            } else {
+                Some((group_move.clone(), slot))
+            };
+            this.set_session_drop_slot(next, cx);
+        }))
+        .on_drop(cx.listener(move |this, drag: &DragSession, _, cx| {
+            this.reorder_session_to_slot(&drag.id, group_drop.as_deref(), slot, cx);
+        }))
+        .when(active, |el| el.child(render_gap_glow_line(true)))
+        .into_any_element()
+}
+
 fn render_ephemeral_card(
     view: &WorkbenchView,
+    active_session_slot: Option<&(Option<String>, usize)>,
     cx: &mut Context<WorkbenchView>,
 ) -> impl IntoElement {
-    let eph_sessions: Vec<AnyElement> = view
-        .sessions
-        .iter()
-        .filter(|s| s.ephemeral)
-        .map(|s| render_session_row(view, s, cx))
-        .collect();
-    let count = eph_sessions.len();
+    let eph_list: Vec<&Session> = view.sessions.iter().filter(|s| s.ephemeral).collect();
+    let count = eph_list.len();
+    let mut eph_sessions: Vec<AnyElement> = Vec::with_capacity(count * 2 + 1);
+    if count > 0 {
+        let is_slot_active = |slot: usize| {
+            active_session_slot.is_some_and(|(g, s)| g.is_none() && *s == slot)
+        };
+        eph_sessions.push(render_session_drop_slot(None, 0, is_slot_active(0), cx));
+        for (idx, s) in eph_list.iter().enumerate() {
+            eph_sessions.push(render_session_row(view, s, idx, None, cx));
+            eph_sessions.push(render_session_drop_slot(
+                None,
+                idx + 1,
+                is_slot_active(idx + 1),
+                cx,
+            ));
+        }
+    }
     let is_ephemeral_active = view.mode == ViewportMode::Terminal
         && view
             .active_session_id
@@ -642,11 +813,10 @@ fn render_ephemeral_card(
                     .border_t_1()
                     .border_color(Palette::project_card_divider())
                     .px(px(8.))
-                    .py(px(6.))
+                    .py(px(4.))
                     .pl(px(12.))
                     .flex()
                     .flex_col()
-                    .gap(px(2.))
                     .children(eph_sessions),
             )
         })
@@ -655,6 +825,8 @@ fn render_ephemeral_card(
 fn render_session_row(
     view: &WorkbenchView,
     s: &Session,
+    row_idx: usize,
+    group_project_id: Option<String>,
     cx: &mut Context<WorkbenchView>,
 ) -> AnyElement {
     let sid = s.id.clone();
@@ -663,7 +835,8 @@ fn render_session_row(
     let sid_promote = s.id.clone();
     let sid_resume = s.id.clone();
     let sid_close = s.id.clone();
-    let sid_drop = s.id.clone();
+    let group_move = group_project_id.clone();
+    let group_drop = group_project_id;
     let drag_sess = DragSession {
         id: s.id.clone(),
         title: s.title.clone(),
@@ -714,11 +887,52 @@ fn render_session_row(
                         label: drag.title.clone(),
                     })
                 })
-                .drag_over::<DragSession>(|style, _, _, _| {
-                    style.border_t_2().border_color(Palette::accent_primary())
-                })
+                .on_drag_move::<DragSession>(cx.listener(move |this, event: &DragMoveEvent<DragSession>, _, cx| {
+                    if !event.bounds.contains(&event.event.position) {
+                        return;
+                    }
+                    let drag_id = &event.drag(cx).id;
+                    let from_pos = this
+                        .sessions
+                        .iter()
+                        .filter(|item| match group_move.as_deref() {
+                            None => item.ephemeral,
+                            Some(pid) => !item.ephemeral && item.project_id == pid,
+                        })
+                        .position(|item| &item.id == drag_id);
+                    let Some(fi) = from_pos else {
+                        return;
+                    };
+                    let top_y = f32::from(event.bounds.origin.y);
+                    let h = f32::from(event.bounds.size.height);
+                    let edge = (h * 0.28).clamp(8.0, 14.0);
+                    let py = f32::from(event.event.position.y);
+                    let slot = if py <= top_y + edge {
+                        Some(row_idx)
+                    } else if py >= top_y + h - edge {
+                        Some(row_idx + 1)
+                    } else {
+                        None
+                    };
+                    let next = slot.and_then(|s| {
+                        if s == fi || s == fi + 1 {
+                            None
+                        } else {
+                            Some((group_move.clone(), s))
+                        }
+                    });
+                    this.set_session_drop_slot(next, cx);
+                }))
                 .on_drop(cx.listener(move |this, drag: &DragSession, _, cx| {
-                    this.reorder_session(&drag.id, &sid_drop, cx);
+                    if let Some(slot) = this
+                        .session_drop_slot
+                        .as_ref()
+                        .and_then(|(g, s)| if *g == group_drop { Some(*s) } else { None })
+                    {
+                        this.reorder_session_to_slot(&drag.id, group_drop.as_deref(), slot, cx);
+                    } else {
+                        this.set_session_drop_slot(None, cx);
+                    }
                 }))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.select_session(&sid, cx);
@@ -928,6 +1142,8 @@ fn render_session_row(
 fn render_project_card(
     view: &WorkbenchView,
     proj: &Project,
+    proj_idx: usize,
+    active_session_slot: Option<&(Option<String>, usize)>,
     cx: &mut Context<WorkbenchView>,
 ) -> impl IntoElement {
     let pid_toggle = proj.id.clone();
@@ -935,7 +1151,6 @@ fn render_project_card(
     let pid_new = proj.id.clone();
     let pid_remove = proj.id.clone();
     let pid_diff = proj.id.clone();
-    let pid_drop = proj.id.clone();
     let drag_proj = DragProject {
         id: proj.id.clone(),
         name: proj.name.clone(),
@@ -960,12 +1175,35 @@ fn render_project_card(
                     .any(|s| s.id == sid && !s.ephemeral && s.project_id == proj.id)
             }));
 
-    let proj_sessions: Vec<AnyElement> = view
+    let raw_sessions: Vec<&Session> = view
         .sessions
         .iter()
         .filter(|s| !s.ephemeral && s.project_id == proj.id)
-        .map(|s| render_session_row(view, s, cx))
         .collect();
+    let sess_count = raw_sessions.len();
+    let mut proj_sessions: Vec<AnyElement> = Vec::with_capacity(sess_count * 2 + 1);
+    if sess_count > 0 {
+        let group_pid = Some(proj.id.clone());
+        let is_slot_active = |slot: usize| {
+            active_session_slot
+                .is_some_and(|(g, s)| g.as_deref() == Some(proj.id.as_str()) && *s == slot)
+        };
+        proj_sessions.push(render_session_drop_slot(
+            group_pid.clone(),
+            0,
+            is_slot_active(0),
+            cx,
+        ));
+        for (idx, s) in raw_sessions.iter().enumerate() {
+            proj_sessions.push(render_session_row(view, s, idx, group_pid.clone(), cx));
+            proj_sessions.push(render_session_drop_slot(
+                group_pid.clone(),
+                idx + 1,
+                is_slot_active(idx + 1),
+                cx,
+            ));
+        }
+    }
 
     div()
         .id(SharedString::from(format!("proj-card-{}", proj.id)))
@@ -989,11 +1227,37 @@ fn render_project_card(
                 label: drag.name.clone(),
             })
         })
-        .drag_over::<DragProject>(|style, _, _, _| {
-            style.border_t_2().border_color(Palette::accent_primary())
-        })
+        .on_drag_move::<DragProject>(cx.listener(move |this, event: &DragMoveEvent<DragProject>, _, cx| {
+            if !event.bounds.contains(&event.event.position) {
+                return;
+            }
+            let drag_id = &event.drag(cx).id;
+            let top_y = f32::from(event.bounds.origin.y);
+            let h = f32::from(event.bounds.size.height);
+            let edge = (h * 0.25).clamp(12.0, 22.0);
+            let py = f32::from(event.event.position.y);
+            let slot = if py <= top_y + edge {
+                Some(proj_idx)
+            } else if py >= top_y + h - edge {
+                Some(proj_idx + 1)
+            } else {
+                None
+            };
+            let next = slot.filter(|&s| {
+                !this
+                    .projects
+                    .iter()
+                    .position(|p| &p.id == drag_id)
+                    .is_some_and(|fi| s == fi || s == fi + 1)
+            });
+            this.set_project_drop_slot(next, cx);
+        }))
         .on_drop(cx.listener(move |this, drag: &DragProject, _, cx| {
-            this.reorder_project(&drag.id, &pid_drop, cx);
+            if let Some(slot) = this.project_drop_slot {
+                this.reorder_project_to_slot(&drag.id, slot, cx);
+            } else {
+                this.set_project_drop_slot(None, cx);
+            }
         }))
         // 卡片头部（下拉箭头 + 文件夹 + 项目名 + 紫色分支胶囊 + 圆形动作图标）
         .child(
@@ -1247,16 +1511,17 @@ fn render_project_card(
                                     ),
                             ),
                     )
-                    .child(
-                        div()
-                            .w_full()
-                            .min_w_0()
-                            .pl(px(4.))
-                            .flex()
-                            .flex_col()
-                            .gap(px(2.))
-                            .children(proj_sessions),
-                    ),
+                    .when(!proj_sessions.is_empty(), |el| {
+                        el.child(
+                            div()
+                                .w_full()
+                                .min_w_0()
+                                .pl(px(4.))
+                                .flex()
+                                .flex_col()
+                                .children(proj_sessions),
+                        )
+                    }),
             )
         })
 }

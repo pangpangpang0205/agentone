@@ -134,6 +134,10 @@ pub struct WorkbenchView {
     last_parsed_terminal_gen: Option<(String, u64)>,
     /// 缓存各会话上次「需要人工介入」检测对应的终端 `generation`，避免静止终端重复扫描。
     last_attention_gen: HashMap<String, (u64, bool)>,
+    /// 侧边栏拖拽重排项目时的目标间隔槽位（0..=projects.len()）。
+    pub project_drop_slot: Option<usize>,
+    /// 侧边栏拖拽重排会话时的目标间隔槽位（(None=临时会话组 | Some(project_id), 0..=group_len)）。
+    pub session_drop_slot: Option<(Option<String>, usize)>,
 }
 
 impl WorkbenchView {
@@ -452,6 +456,8 @@ impl WorkbenchView {
             load_chart,
             last_parsed_terminal_gen: None,
             last_attention_gen: HashMap::new(),
+            project_drop_slot: None,
+            session_drop_slot: None,
         };
 
         // 启动时在后台清理上次异常退出遗留的旧临时沙盒目录
@@ -803,25 +809,59 @@ impl WorkbenchView {
         }
     }
 
-    /// 拖拽重排项目顺序（跨置顶分组拖拽时同步目标分组的置顶状态并持久化到 SQLite）。
-    pub fn reorder_project(&mut self, from_id: &str, to_id: &str, cx: &mut Context<Self>) {
-        if from_id == to_id {
+    pub fn set_project_drop_slot(&mut self, slot: Option<usize>, cx: &mut Context<Self>) {
+        if self.project_drop_slot != slot {
+            self.project_drop_slot = slot;
+            cx.notify();
+        }
+    }
+
+    pub fn set_session_drop_slot(
+        &mut self,
+        slot: Option<(Option<String>, usize)>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.session_drop_slot != slot {
+            self.session_drop_slot = slot;
+            cx.notify();
+        }
+    }
+
+    /// 按间隔槽位拖拽重排项目顺序（slot 范围 0..=projects.len()，跨置顶分组时同步置顶状态并持久化）。
+    pub fn reorder_project_to_slot(
+        &mut self,
+        from_id: &str,
+        target_slot: usize,
+        cx: &mut Context<Self>,
+    ) {
+        self.project_drop_slot = None;
+        let Some(from_idx) = self.projects.iter().position(|p| p.id == from_id) else {
+            cx.notify();
+            return;
+        };
+        let clamped_slot = target_slot.min(self.projects.len());
+        if clamped_slot == from_idx || clamped_slot == from_idx + 1 {
+            cx.notify();
             return;
         }
-        let Some(from_idx) = self.projects.iter().position(|p| p.id == from_id) else {
-            return;
-        };
-        let Some(to_idx) = self.projects.iter().position(|p| p.id == to_id) else {
-            return;
-        };
-        let target_pinned = self.projects[to_idx].pinned;
+        let prev_pinned = clamped_slot
+            .checked_sub(1)
+            .and_then(|i| self.projects.get(i))
+            .map(|p| p.pinned);
+        let next_pinned = self.projects.get(clamped_slot).map(|p| p.pinned);
         let mut item = self.projects.remove(from_idx);
-        item.pinned = target_pinned;
-        let insert_idx = self
-            .projects
-            .iter()
-            .position(|p| p.id == to_id)
-            .unwrap_or(self.projects.len());
+        match (prev_pinned, next_pinned) {
+            (Some(a), Some(b)) if a == b => item.pinned = a,
+            (None, Some(b)) => item.pinned = b,
+            (Some(a), None) => item.pinned = a,
+            _ => {}
+        }
+        let insert_idx = if from_idx < clamped_slot {
+            clamped_slot - 1
+        } else {
+            clamped_slot
+        }
+        .min(self.projects.len());
         self.projects.insert(insert_idx, item);
         for (i, p) in self.projects.iter_mut().enumerate() {
             p.sort_order = i as i64;
@@ -851,32 +891,65 @@ impl WorkbenchView {
         cx.notify();
     }
 
-    /// 同项目内拖拽重排会话顺序（跨置顶分组时同步目标分组的置顶状态并持久化）。
-    pub fn reorder_session(&mut self, from_id: &str, to_id: &str, cx: &mut Context<Self>) {
-        if from_id == to_id {
-            return;
-        }
-        let Some(from_idx) = self.sessions.iter().position(|s| s.id == from_id) else {
-            return;
-        };
-        let Some(to_idx) = self.sessions.iter().position(|s| s.id == to_id) else {
-            return;
-        };
-        let same_group = self.sessions[from_idx].ephemeral == self.sessions[to_idx].ephemeral
-            && (self.sessions[from_idx].ephemeral
-                || self.sessions[from_idx].project_id == self.sessions[to_idx].project_id);
-        if !same_group {
-            return;
-        }
-        let target_pinned = self.sessions[to_idx].pinned;
-        let mut item = self.sessions.remove(from_idx);
-        item.pinned = target_pinned;
-        let insert_idx = self
+    /// 同分组内按间隔槽位拖拽重排会话顺序（group_project_id: None=临时会话, Some(pid)=对应项目）。
+    pub fn reorder_session_to_slot(
+        &mut self,
+        from_id: &str,
+        group_project_id: Option<&str>,
+        target_slot: usize,
+        cx: &mut Context<Self>,
+    ) {
+        self.session_drop_slot = None;
+        let group_indices: Vec<usize> = self
             .sessions
             .iter()
-            .position(|s| s.id == to_id)
-            .unwrap_or(self.sessions.len());
-        self.sessions.insert(insert_idx, item);
+            .enumerate()
+            .filter(|(_, s)| match group_project_id {
+                None => s.ephemeral,
+                Some(pid) => !s.ephemeral && s.project_id == pid,
+            })
+            .map(|(i, _)| i)
+            .collect();
+        let Some(from_pos) = group_indices
+            .iter()
+            .position(|&idx| self.sessions[idx].id == from_id)
+        else {
+            cx.notify();
+            return;
+        };
+        let clamped_slot = target_slot.min(group_indices.len());
+        if clamped_slot == from_pos || clamped_slot == from_pos + 1 {
+            cx.notify();
+            return;
+        }
+        let prev_pinned = clamped_slot
+            .checked_sub(1)
+            .and_then(|i| group_indices.get(i))
+            .map(|&idx| self.sessions[idx].pinned);
+        let next_pinned = group_indices
+            .get(clamped_slot)
+            .map(|&idx| self.sessions[idx].pinned);
+        let mut group_items: Vec<Session> = group_indices
+            .iter()
+            .map(|&idx| self.sessions[idx].clone())
+            .collect();
+        let mut item = group_items.remove(from_pos);
+        match (prev_pinned, next_pinned) {
+            (Some(a), Some(b)) if a == b => item.pinned = a,
+            (None, Some(b)) => item.pinned = b,
+            (Some(a), None) => item.pinned = a,
+            _ => {}
+        }
+        let insert_pos = if from_pos < clamped_slot {
+            clamped_slot - 1
+        } else {
+            clamped_slot
+        }
+        .min(group_items.len());
+        group_items.insert(insert_pos, item);
+        for (slot_idx, item) in group_indices.into_iter().zip(group_items) {
+            self.sessions[slot_idx] = item;
+        }
         for (i, s) in self.sessions.iter_mut().enumerate() {
             s.sort_order = i as i64;
         }
