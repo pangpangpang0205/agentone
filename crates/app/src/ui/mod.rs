@@ -6,4 +6,5 @@ pub mod matrix;
 pub mod provider_icon;
 pub mod sidebar;
 pub mod titlebar;
+pub mod weather_fx;
 pub mod workspace;

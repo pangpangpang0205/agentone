@@ -203,6 +203,7 @@ impl Render for WorkbenchView {
                     })
                     .child(ui::workspace::render_workspace(self, cx)),
             )
+            .child(self.weather_fx.clone())
             .child(self.titlebar_glow.clone())
             .when_some(ui::sidebar::render_modals(self, cx), |el, modal| {
                 el.child(modal)

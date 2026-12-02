@@ -185,27 +185,28 @@ pub fn render_sidebar(view: &WorkbenchView, cx: &mut Context<WorkbenchView>) -> 
                         ),
                 ),
         )
-        // 4. 可滚动项目卡片列表
+        // 4. 可滚动项目卡片列表（参考 UI：拉大项目卡片间距，搭配大圆角与半透明玻璃质感）
         .child(
             div()
                 .id("projects-scroll")
                 .flex_1()
                 .overflow_y_scroll()
                 .px(px(10.))
-                .pb_3()
+                .pt(px(2.))
+                .pb_4()
                 .flex()
                 .flex_col()
-                .gap(px(8.))
+                .gap(px(14.))
                 .child(render_ephemeral_card(view, cx))
                 .children(project_cards)
                 .when(total_projects == 0, |el| {
                     el.child(
                         div()
                             .p_3()
-                            .rounded(px(8.))
-                            .bg(Palette::bg_card())
+                            .rounded(px(12.))
+                            .bg(Palette::project_card_bg())
                             .border_1()
-                            .border_color(Palette::border_subtle())
+                            .border_color(Palette::project_card_border())
                             .text_xs()
                             .text_color(Palette::text_muted())
                             .child("点击右上角 + 添加本地 Git 项目目录"),
@@ -510,31 +511,41 @@ fn render_ephemeral_card(
         .map(|s| render_session_row(view, s, cx))
         .collect();
     let count = eph_sessions.len();
+    let is_ephemeral_active = view.mode == ViewportMode::Terminal
+        && view
+            .active_session_id
+            .as_deref()
+            .is_some_and(|sid| view.sessions.iter().any(|s| s.id == sid && s.ephemeral));
 
     div()
         .id("ephemeral-card")
         .w_full()
         .min_w_0()
-        .rounded(px(9.))
-        .bg(Palette::bg_card())
-        .border_1()
-        .border_color(if count > 0 {
-            Palette::border_active()
+        .rounded(px(12.))
+        .bg(if is_ephemeral_active {
+            Palette::project_card_bg_active()
         } else {
-            Palette::border_subtle()
+            Palette::project_card_bg()
+        })
+        .border_1()
+        .border_color(if is_ephemeral_active || count > 0 {
+            Palette::project_card_border_active()
+        } else {
+            Palette::project_card_border()
         })
         .overflow_hidden()
         .child(
             div()
                 .id("ephemeral-head")
                 .cursor_pointer()
-                .px(px(9.))
-                .py(px(7.))
+                .px(px(10.))
+                .py(px(8.))
+                .bg(Palette::project_card_header_bg())
                 .flex()
                 .items_center()
                 .justify_between()
                 .gap_1()
-                .hover(|s| s.bg(Palette::bg_card_hover()))
+                .hover(|s| s.bg(Palette::project_card_header_hover()))
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.toggle_collapse_ephemeral(cx);
                 }))
@@ -629,7 +640,7 @@ fn render_ephemeral_card(
                     .min_w_0()
                     .overflow_hidden()
                     .border_t_1()
-                    .border_color(Palette::border_subtle())
+                    .border_color(Palette::project_card_divider())
                     .px(px(8.))
                     .py(px(6.))
                     .pl(px(12.))
@@ -660,20 +671,15 @@ fn render_session_row(
     let is_active = view.mode == ViewportMode::Terminal
         && view.active_session_id.as_deref() == Some(s.id.as_str());
     let is_running = s.status == SessionStatus::Running;
-    let status_color = match s.status {
-        SessionStatus::Running => Palette::status_running_blue(),
-        SessionStatus::Ready => Palette::status_ready(),
-        SessionStatus::NeedsAttention => Palette::status_badge(),
-        SessionStatus::Exited => Palette::status_deleted(),
-    };
+    let has_unread = view.unread_sessions.contains(&s.id);
+    let colors = Palette::session_status_colors(s.status, is_active, has_unread);
     let status_label = match &s.model {
         Some(m) => format!("{} · {m}", s.status.label()),
         None => s.status.label().to_string(),
     };
     let rel_time = format_relative_time(s.updated_at);
-    let has_unread = view.unread_sessions.contains(&s.id);
 
-    // 外层容器绘制左侧 1px 垂直连接线 + 水平分支短线
+    // 外层容器绘制左侧 1px 垂直连接线 + 水平分支短线（按会话状态联动染色）
     div()
         .w_full()
         .min_w_0()
@@ -686,8 +692,8 @@ fn render_session_row(
                 .flex_shrink_0()
                 .flex()
                 .items_center()
-                .child(div().w(px(1.)).h_full().bg(Palette::border_subtle()))
-                .child(div().w(px(9.)).h(px(1.)).bg(Palette::border_subtle())),
+                .child(div().w(px(1.)).h_full().bg(colors.tree_line))
+                .child(div().w(px(9.)).h(px(1.)).bg(colors.tree_line)),
         )
         .child(
             div()
@@ -698,19 +704,11 @@ fn render_session_row(
                 .cursor_pointer()
                 .px_2()
                 .py(px(7.))
-                .rounded(px(7.))
-                .bg(if is_active {
-                    Palette::bg_active()
-                } else {
-                    gpui_kit::transparent_black()
-                })
+                .rounded(px(8.))
+                .bg(colors.bg)
                 .border_1()
-                .border_color(if is_active {
-                    Palette::border_active()
-                } else {
-                    gpui_kit::transparent_black()
-                })
-                .hover(|st| st.bg(Palette::bg_card_hover()))
+                .border_color(colors.border)
+                .hover(move |st| st.bg(colors.hover_bg))
                 .on_drag(drag_sess, |drag, _, _, cx| {
                     cx.new(|_| DragPreview {
                         label: drag.title.clone(),
@@ -751,7 +749,7 @@ fn render_session_row(
                                         .overflow_hidden()
                                         .text_xs()
                                         .font_weight(FontWeight::MEDIUM)
-                                        .text_color(Palette::text_primary())
+                                        .text_color(colors.title)
                                         .truncate()
                                         .child(s.title.clone()),
                                 ),
@@ -769,7 +767,7 @@ fn render_session_row(
                                             .h(px(7.))
                                             .flex_shrink_0()
                                             .rounded_full()
-                                            .bg(Palette::status_deleted()),
+                                            .bg(colors.unread_dot),
                                     )
                                 })
                                 .child(
@@ -876,15 +874,11 @@ fn render_session_row(
                         .items_center()
                         .gap(px(5.))
                         .text_xs()
-                        .text_color(if is_running {
-                            Palette::status_running_blue()
-                        } else {
-                            Palette::text_muted()
-                        })
+                        .text_color(colors.status_text)
                         .child(if is_running {
                             div()
                                 .flex_shrink_0()
-                                .text_color(status_color)
+                                .text_color(colors.status_dot)
                                 .child("⠿")
                                 .into_any_element()
                         } else {
@@ -893,7 +887,7 @@ fn render_session_row(
                                 .h(px(5.))
                                 .flex_shrink_0()
                                 .rounded_full()
-                                .bg(status_color)
+                                .bg(colors.status_dot)
                                 .into_any_element()
                         })
                         .child(
@@ -958,6 +952,13 @@ fn render_project_card(
 
     let is_diff_active = view.mode == ViewportMode::FilesDiff
         && view.active_project_id.as_deref() == Some(proj.id.as_str());
+    let is_project_active = is_diff_active
+        || (view.mode == ViewportMode::Terminal
+            && view.active_session_id.as_deref().is_some_and(|sid| {
+                view.sessions
+                    .iter()
+                    .any(|s| s.id == sid && !s.ephemeral && s.project_id == proj.id)
+            }));
 
     let proj_sessions: Vec<AnyElement> = view
         .sessions
@@ -970,10 +971,18 @@ fn render_project_card(
         .id(SharedString::from(format!("proj-card-{}", proj.id)))
         .w_full()
         .min_w_0()
-        .rounded(px(9.))
-        .bg(Palette::bg_card())
+        .rounded(px(12.))
+        .bg(if is_project_active {
+            Palette::project_card_bg_active()
+        } else {
+            Palette::project_card_bg()
+        })
         .border_1()
-        .border_color(Palette::border_subtle())
+        .border_color(if is_project_active {
+            Palette::project_card_border_active()
+        } else {
+            Palette::project_card_border()
+        })
         .overflow_hidden()
         .on_drag(drag_proj, |drag, _, _, cx| {
             cx.new(|_| DragPreview {
@@ -991,13 +1000,14 @@ fn render_project_card(
             div()
                 .id(SharedString::from(format!("proj-head-{}", proj.id)))
                 .cursor_pointer()
-                .px(px(9.))
+                .px(px(10.))
                 .py(px(8.))
+                .bg(Palette::project_card_header_bg())
                 .flex()
                 .items_center()
                 .justify_between()
                 .gap_1()
-                .hover(|s| s.bg(Palette::bg_card_hover()))
+                .hover(|s| s.bg(Palette::project_card_header_hover()))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.toggle_collapse_project(&pid_toggle, cx);
                 }))
@@ -1132,7 +1142,7 @@ fn render_project_card(
                     .min_w_0()
                     .overflow_hidden()
                     .border_t_1()
-                    .border_color(Palette::border_subtle())
+                    .border_color(Palette::project_card_divider())
                     .px(px(8.))
                     .py(px(6.))
                     .flex()

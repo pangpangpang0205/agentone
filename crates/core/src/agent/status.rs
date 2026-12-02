@@ -16,6 +16,10 @@ pub struct SessionActivityProbe {
 
 /// 状态机配置阈值。
 pub const OUTPUT_ACTIVE_WINDOW_MS: i64 = 1_500;
+/// 已处于 Running 状态时的非对称保持窗口（过滤模型思考停顿导致的 Running <-> Ready 来回抖动）。
+pub const RUNNING_HOLD_WINDOW_MS: i64 = 3_500;
+/// 仅凭子进程存在触发 Ready -> Running 所需的连续命中次数（过滤 git status 等瞬态子进程）。
+pub const BUSY_CHILD_CONFIRM_HITS: u8 = 2;
 /// 连续运行达到该时长后转入 Ready，才视为真实「任务执行完成」（过滤启动横幅、输入回显、状态栏刷新等短时抖动）。
 pub const MIN_TASK_RUN_DURATION_MS: i64 = 6_000;
 /// 会话刚启动/恢复时的静默保护期，期间不触发完成提示音。
@@ -59,6 +63,54 @@ pub fn evaluate_session_status(
     } else {
         SessionStatus::Ready
     }
+}
+
+/// 带非对称迟滞（Hysteresis）与瞬态子进程防抖的会话状态评估：
+/// - Ready -> Running：要求实质输出、日志事件，或子进程连续 2 次扫描存活；
+/// - Running -> Ready：在最后一次活跃信号后额外保持 `RUNNING_HOLD_WINDOW_MS`（3.5s），
+///   避免模型思考停顿或状态栏微刷新引起 Running / Ready 来回跳动。
+pub fn evaluate_session_status_with_hysteresis(
+    prev_status: SessionStatus,
+    probe: SessionActivityProbe,
+    active_parent_pids: &HashSet<u32>,
+    consecutive_busy_child_hits: &mut u8,
+    last_running_signal_ms: &mut i64,
+) -> SessionStatus {
+    if !probe.pty_alive {
+        *consecutive_busy_child_hits = 0;
+        *last_running_signal_ms = 0;
+        return SessionStatus::Exited;
+    }
+
+    let raw_busy_child = probe
+        .root_pid
+        .is_some_and(|pid| active_parent_pids.contains(&pid));
+    if raw_busy_child {
+        *consecutive_busy_child_hits = consecutive_busy_child_hits.saturating_add(1);
+    } else {
+        *consecutive_busy_child_hits = 0;
+    }
+
+    let recent_log = probe
+        .log_event_ms
+        .is_some_and(|ms| probe.now_ms.saturating_sub(ms) <= OUTPUT_ACTIVE_WINDOW_MS);
+    let recent_output = probe.now_ms.saturating_sub(probe.last_output_ms) <= OUTPUT_ACTIVE_WINDOW_MS;
+    let confirmed_busy_child = *consecutive_busy_child_hits >= BUSY_CHILD_CONFIRM_HITS
+        || (prev_status == SessionStatus::Running && raw_busy_child);
+
+    if recent_log || recent_output || confirmed_busy_child {
+        *last_running_signal_ms = probe.now_ms;
+        return SessionStatus::Running;
+    }
+
+    if prev_status == SessionStatus::Running
+        && *last_running_signal_ms > 0
+        && probe.now_ms.saturating_sub(*last_running_signal_ms) <= RUNNING_HOLD_WINDOW_MS
+    {
+        return SessionStatus::Running;
+    }
+
+    SessionStatus::Ready
 }
 
 /// 基于终端末尾可视文本检测是否停在「需要人工介入」（权限确认、安全提示、Y/N 交互等）。
@@ -353,6 +405,81 @@ mod tests {
             ),
             SessionStatus::Running
         );
+    }
+
+    #[test]
+    fn hysteresis_prevents_running_ready_flapping() {
+        let empty = HashSet::new();
+        let mut busy = HashSet::new();
+        busy.insert(42);
+
+        let mut child_hits = 0u8;
+        let mut last_sig = 0i64;
+
+        // 瞬态子进程单次出现不应立刻将 Ready 拉到 Running
+        let st1 = evaluate_session_status_with_hysteresis(
+            SessionStatus::Ready,
+            SessionActivityProbe {
+                pty_alive: true,
+                root_pid: Some(42),
+                last_output_ms: 0,
+                now_ms: 10_000,
+                log_event_ms: None,
+            },
+            &busy,
+            &mut child_hits,
+            &mut last_sig,
+        );
+        assert_eq!(st1, SessionStatus::Ready);
+        assert_eq!(child_hits, 1);
+
+        // 连续第二次命中子进程 -> 确认为 Running
+        let st2 = evaluate_session_status_with_hysteresis(
+            st1,
+            SessionActivityProbe {
+                pty_alive: true,
+                root_pid: Some(42),
+                last_output_ms: 0,
+                now_ms: 10_600,
+                log_event_ms: None,
+            },
+            &busy,
+            &mut child_hits,
+            &mut last_sig,
+        );
+        assert_eq!(st2, SessionStatus::Running);
+
+        // 子进程短暂结束 2.5s 内仍保持 Running（防止思考停顿抖动）
+        let st3 = evaluate_session_status_with_hysteresis(
+            st2,
+            SessionActivityProbe {
+                pty_alive: true,
+                root_pid: Some(42),
+                last_output_ms: 0,
+                now_ms: 13_100,
+                log_event_ms: None,
+            },
+            &empty,
+            &mut child_hits,
+            &mut last_sig,
+        );
+        assert_eq!(st3, SessionStatus::Running);
+
+        // 超过 3.5s 保持窗口且无新输出 -> 平滑回到 Ready
+        let st4 = evaluate_session_status_with_hysteresis(
+            st3,
+            SessionActivityProbe {
+                pty_alive: true,
+                root_pid: Some(42),
+                last_output_ms: 0,
+                now_ms: 14_500,
+                log_event_ms: None,
+            },
+            &empty,
+            &mut child_hits,
+            &mut last_sig,
+        );
+        assert_eq!(st4, SessionStatus::Ready);
     }
 
     #[test]

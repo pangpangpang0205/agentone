@@ -1,6 +1,7 @@
 use crate::ui::dashboard::SystemLoadCardView;
 use crate::ui::sidebar::BrandGlareView;
 use crate::ui::titlebar::TitlebarGlowView;
+use crate::ui::weather_fx::WeatherFxView;
 use chrono::{DateTime, Utc};
 use gpui_kit::component::input::InputState;
 use gpui_kit::*;
@@ -13,8 +14,8 @@ use workbench_core::agent::status::{
     MIN_TASK_RUN_DURATION_MS, NOTIFICATION_COOLDOWN_MS, NotificationReason,
     SESSION_STARTUP_GRACE_MS, SessionActivityProbe, collect_parents_with_children,
     default_ephemeral_session_title, default_session_title, detect_needs_attention,
-    evaluate_session_status, infer_session_title_from_terminal, is_auto_replaceable_title,
-    new_process_scanner, play_soft_notification_sound,
+    evaluate_session_status_with_hysteresis, infer_session_title_from_terminal,
+    is_auto_replaceable_title, new_process_scanner, play_soft_notification_sound,
 };
 use workbench_core::gemini_bridge::{
     GEMINI_BUNDLE_ID, HandoffContext, HandoffOptions, build_handoff_markdown,
@@ -60,12 +61,14 @@ pub enum AgentPickerTarget {
     Ephemeral,
 }
 
-/// 记录单个会话的任务连续运行与通知冷却状态，过滤普通 Ready/Running 抖动。
+/// 记录单个会话的任务连续运行、迟滞防抖与通知冷却状态，过滤普通 Ready/Running 抖动。
 #[derive(Debug, Clone, Copy, Default)]
 pub struct SessionTaskTracker {
     pub spawned_at_ms: i64,
     pub running_since_ms: Option<i64>,
     pub last_notified_ms: i64,
+    pub consecutive_busy_child_hits: u8,
+    pub last_running_signal_ms: i64,
 }
 
 /// 桌面工作台统一根状态（由 GPUI Entity 托管）。
@@ -122,9 +125,10 @@ pub struct WorkbenchView {
     pub toast_expires_at_ms: i64,
     /// 仅在 About 弹层打开时推进的星轨动画相位（弧度）。
     pub glare_phase: f32,
-    /// 独立局部重绘的顶栏流光、侧边栏品牌炫光与系统负载动态卡片子实体（避免触发根视图 20fps 重建）。
+    /// 独立局部重绘的顶栏流光、侧边栏品牌炫光、全局氛围天气特效与系统负载动态卡片子实体（避免触发根视图重建）。
     pub titlebar_glow: Entity<TitlebarGlowView>,
     pub brand_glare: Entity<BrandGlareView>,
+    pub weather_fx: Entity<WeatherFxView>,
     pub load_chart: Entity<SystemLoadCardView>,
     /// 缓存上次已解析的活跃终端 `(session_id, generation)`，空闲终端跳过重复 `visible_text()` 扫描。
     last_parsed_terminal_gen: Option<(String, u64)>,
@@ -393,6 +397,7 @@ impl WorkbenchView {
         .detach();
 
         let titlebar_glow = cx.new(TitlebarGlowView::new);
+        let weather_fx = cx.new(WeatherFxView::new);
         let self_weak = cx.entity().downgrade();
         let brand_glare = cx.new(|cx| BrandGlareView::new(self_weak.clone(), cx));
         let load_chart = cx.new(|cx| SystemLoadCardView::new(self_weak, cx));
@@ -443,6 +448,7 @@ impl WorkbenchView {
             glare_phase: 0.0,
             titlebar_glow,
             brand_glare,
+            weather_fx,
             load_chart,
             last_parsed_terminal_gen: None,
             last_attention_gen: HashMap::new(),
@@ -516,7 +522,23 @@ impl WorkbenchView {
                 now_ms,
                 log_event_ms: None,
             };
-            let mut next_status = evaluate_session_status(probe, active_parents);
+            let tracker = self
+                .session_task_trackers
+                .entry(session.id.clone())
+                .or_insert(SessionTaskTracker {
+                    spawned_at_ms: now_ms,
+                    running_since_ms: None,
+                    last_notified_ms: 0,
+                    consecutive_busy_child_hits: 0,
+                    last_running_signal_ms: 0,
+                });
+            let mut next_status = evaluate_session_status_with_hysteresis(
+                session.status,
+                probe,
+                active_parents,
+                &mut tracker.consecutive_busy_child_hits,
+                &mut tracker.last_running_signal_ms,
+            );
             if next_status == SessionStatus::Ready {
                 let cur_gen = st.generation();
                 let needs_attention = match self.last_attention_gen.get(&session.id) {
@@ -532,15 +554,6 @@ impl WorkbenchView {
                     next_status = SessionStatus::NeedsAttention;
                 }
             }
-
-            let tracker = self
-                .session_task_trackers
-                .entry(session.id.clone())
-                .or_insert(SessionTaskTracker {
-                    spawned_at_ms: now_ms,
-                    running_since_ms: None,
-                    last_notified_ms: 0,
-                });
 
             let run_duration_ms = if next_status == SessionStatus::Running {
                 tracker.running_since_ms.get_or_insert(now_ms);
@@ -664,6 +677,8 @@ impl WorkbenchView {
                 spawned_at_ms: Utc::now().timestamp_millis(),
                 running_since_ms: None,
                 last_notified_ms: 0,
+                consecutive_busy_child_hits: 0,
+                last_running_signal_ms: 0,
             },
         );
         if let Some(old) = self

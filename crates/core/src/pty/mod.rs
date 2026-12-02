@@ -146,9 +146,14 @@ impl PtyHandle {
                     match reader.read(&mut buf) {
                         Ok(0) => break,
                         Ok(n) => {
-                            last_output_reader
-                                .store(chrono::Utc::now().timestamp_millis(), Ordering::Relaxed);
-                            if tx.send(buf[..n].to_vec()).is_err() {
+                            let chunk = &buf[..n];
+                            if has_meaningful_pty_output(chunk) {
+                                last_output_reader.store(
+                                    chrono::Utc::now().timestamp_millis(),
+                                    Ordering::Relaxed,
+                                );
+                            }
+                            if tx.send(chunk.to_vec()).is_err() {
                                 break;
                             }
                         }
@@ -255,8 +260,86 @@ impl Drop for PtyHandle {
     }
 }
 
+/// 判断单个 PTY 输出块是否包含实质可见内容（过滤光标闪烁、ANSI 控制序列、空重绘及单字符按键回显）。
+pub fn has_meaningful_pty_output(bytes: &[u8]) -> bool {
+    let mut i = 0usize;
+    let mut visible_bytes = 0usize;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == 0x1b {
+            // 跳过 ANSI ESC / CSI / OSC 转义序列
+            i += 1;
+            if i >= bytes.len() {
+                break;
+            }
+            match bytes[i] {
+                b'[' => {
+                    i += 1;
+                    while i < bytes.len() && !(0x40..=0x7e).contains(&bytes[i]) {
+                        i += 1;
+                    }
+                    if i < bytes.len() {
+                        i += 1;
+                    }
+                }
+                b']' => {
+                    i += 1;
+                    while i < bytes.len() {
+                        if bytes[i] == 0x07 {
+                            i += 1;
+                            break;
+                        }
+                        if bytes[i] == 0x1b && i + 1 < bytes.len() && bytes[i + 1] == b'\\' {
+                            i += 2;
+                            break;
+                        }
+                        i += 1;
+                    }
+                }
+                _ => {
+                    i += 1;
+                }
+            }
+            continue;
+        }
+
+        // 识别 UTF-8 Braille 旋转加载符（U+2800..=U+28FF: E2 A0..A3 80..BF）
+        if b == 0xe2
+            && i + 2 < bytes.len()
+            && (0xa0..=0xa3).contains(&bytes[i + 1])
+            && (0x80..=0xbf).contains(&bytes[i + 2])
+        {
+            return true;
+        }
+
+        if b >= 0x21 && b != 0x7f {
+            visible_bytes += 1;
+            if visible_bytes >= 4 {
+                return true;
+            }
+        }
+        i += 1;
+    }
+
+    false
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn filters_ansi_only_and_single_char_echo_from_meaningful_output() {
+        // 光标闪烁与空控制序列不应触发 Running
+        assert!(!super::has_meaningful_pty_output(b"\x1b[?25l\x1b[?25h"));
+        assert!(!super::has_meaningful_pty_output(b"\x1b]0;title\x07\x1b[2K\r"));
+        // 单字符按键回显不应触发 Running
+        assert!(!super::has_meaningful_pty_output(b"j"));
+        assert!(!super::has_meaningful_pty_output(b"ab"));
+        // Braille 旋转加载符与正常流式文本应触发 Running
+        assert!(super::has_meaningful_pty_output("⠋".as_bytes()));
+        assert!(super::has_meaningful_pty_output(b"\x1b[32mThinking...\x1b[0m"));
+    }
+
     use super::*;
 
     #[test]
