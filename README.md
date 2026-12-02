@@ -89,7 +89,6 @@ curl -fsSL https://raw.githubusercontent.com/pangpangpang0205/agentone/main/scri
 
 ### Build Standalone `Agentone.app`
 
-```bash
 git clone https://github.com/pangpangpang0205/agentone.git
 cd agentone
 
